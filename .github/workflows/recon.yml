@@ -1,0 +1,26 @@
+name: recon
+on: [workflow_dispatch]
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    steps:
+      - name: ดึงโค้ด Bochs และรวบรวมไฟล์ที่ต้องอ่าน
+        run: |
+          git clone --depth 1 https://github.com/bochs-emu/Bochs.git
+          cd Bochs/bochs
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+          git rev-parse HEAD > "$OUT/commit.txt"
+          ls -la bios > "$OUT/bios_list.txt"
+          find . \( -name nogui.cc -o -name gui.h -o -name gui.cc -o -name main.cc \
+            -o -name devices.h -o -name devices.cc -o -name vga.h -o -name vga.cc \
+            -o -name vgacore.h -o -name vgacore.cc -o -name keyboard.h -o -name keyboard.cc \
+            -o -name mouse.h -o -name mouse.cc -o -name keymap.h \) -type f > "$OUT/found.txt"
+          grep -rl 'BX_KEY_CTRL_L' --include='*.h' . >> "$OUT/found.txt" || true
+          sort -u "$OUT/found.txt" | while read -r f; do cp --parents "$f" "$OUT/"; done
+          find "$OUT" -type f -exec ls -la {} \; | sort -k9 > "$OUT/summary.txt"
+          cat "$OUT/summary.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bochs-source-for-claude
+          path: out
