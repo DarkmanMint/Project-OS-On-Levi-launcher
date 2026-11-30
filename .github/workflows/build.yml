@@ -9,4 +9,4 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/bochs-emu/Bochs.git
           ls Bochs/bochs | head -50
-          ls -la kolibri.img
+          kolibri.img
