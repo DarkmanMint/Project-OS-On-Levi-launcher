@@ -20,8 +20,8 @@ jobs:
             "type": "preload-native",
             "name": "OS Mod",
             "author": "DarkmanMint",
-            "description": "KolibriOS inside Minecraft - step 1: test screen with touch",
-            "version": "0.0.1",
+            "description": "KolibriOS inside Minecraft - step 2: Bochs + KolibriOS",
+            "version": "0.0.2",
             "entry": "libOSMod.so",
             "icon": "",
             "minecraft_versions": []
@@ -33,6 +33,7 @@ jobs:
 
           import android.app.Activity;
           import android.graphics.Bitmap;
+          import android.graphics.Color;
           import android.os.Handler;
           import android.os.Looper;
           import android.util.Log;
@@ -40,31 +41,51 @@ jobs:
           import android.view.MotionEvent;
           import android.view.View;
           import android.view.ViewGroup;
+          import android.widget.Button;
           import android.widget.FrameLayout;
           import android.widget.ImageView;
+          import android.widget.LinearLayout;
           import android.widget.Toast;
           import org.levimc.launcher.core.minecraft.MinecraftActivityState;
 
-          /** Step 1: a test "screen" (moving colours) drawn over Minecraft; touching it moves a white cross. */
+          /** Step 2: shows the Bochs (KolibriOS) screen; dragging = touchpad mouse, tap = click, buttons = keys. */
           public final class Bootstrap {
               private static final String TAG = "OSMod";
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
-              private static final int W = 320, H = 200;
-              private static final int[] PIX = new int[W * H];
+              private static final int[] BUF = new int[1024 * 768];
 
-              private static boolean enabled, ticking;
+              private static String dir = "";
+              private static boolean enabled, ticking, started;
               private static Activity attachedTo;
+              private static LinearLayout root;
               private static ImageView screen;
               private static Bitmap bmp;
-              private static int frame, touchX = W / 2, touchY = H / 2;
+              private static int bw, bh;
+
+              private static float lastX, lastY, downX, downY, accX, accY;
+              private static long downT;
+              private static boolean moved;
+
+              private static native void nativeStart(String dir);
+              private static native int nativeFrame(int[] out);
+              private static native void nativeMouse(int dx, int dy, int buttons);
+              private static native void nativeKey(int code, boolean down);
 
               private Bootstrap() {}
 
-              public static void onLoad(String libPath) { Log.i(TAG, "loaded from " + libPath); }
+              public static void onLoad(String libPath) {
+                  int i = libPath == null ? -1 : libPath.lastIndexOf('/');
+                  dir = i > 0 ? libPath.substring(0, i) : "";
+                  Log.i(TAG, "loaded from " + libPath + " dir=" + dir);
+              }
 
               public static void onEnable() {
                   MAIN.post(new Runnable() { @Override public void run() {
                       enabled = true;
+                      if (!started) {
+                          started = true;
+                          try { nativeStart(dir); } catch (Throwable t) { Log.e(TAG, "nativeStart failed", t); }
+                      }
                       if (!ticking) { ticking = true; MAIN.post(TICK); }
                   }});
               }
@@ -86,67 +107,416 @@ jobs:
                   Activity a = MinecraftActivityState.getCurrentActivity();
                   if (a == null || a.isFinishing() || a.isDestroyed()) { detach(); return; }
                   if (a != attachedTo) attach(a);
-                  draw();
+                  if (screen == null) return;
+                  int r = nativeFrame(BUF);
+                  if (r == 0) return;
+                  int w = r >>> 16, h = r & 0xFFFF;
+                  if (bmp == null || w != bw || h != bh) {
+                      bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                      bw = w; bh = h;
+                      screen.setImageBitmap(bmp);
+                  }
+                  bmp.setPixels(BUF, 0, w, 0, 0, w, h);
+                  screen.invalidate();
               }
 
-              private static void attach(Activity a) {
+              private static void tapKey(final int code) {
+                  nativeKey(code, true);
+                  MAIN.postDelayed(new Runnable() { @Override public void run() { nativeKey(code, false); } }, 70);
+              }
+
+              private static void click(final int button) {
+                  nativeMouse(0, 0, button);
+                  MAIN.postDelayed(new Runnable() { @Override public void run() { nativeMouse(0, 0, 0); } }, 70);
+              }
+
+              private static Button makeButton(Activity a, String label, View.OnClickListener l) {
+                  Button b = new Button(a);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextSize(11);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setMinHeight(0);
+                  b.setMinimumHeight(0);
+                  b.setPadding(2, 2, 2, 2);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+
+              private static void attach(final Activity a) {
                   detach();
-                  bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+                  final float d = a.getResources().getDisplayMetrics().density;
+
                   screen = new ImageView(a);
-                  screen.setScaleType(ImageView.ScaleType.FIT_XY);
-                  screen.setImageBitmap(bmp);
+                  screen.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                  screen.setBackgroundColor(Color.BLACK);
                   screen.setOnTouchListener(new View.OnTouchListener() {
                       @Override public boolean onTouch(View v, MotionEvent e) {
-                          if (v.getWidth() > 0 && v.getHeight() > 0) {
-                              touchX = clamp((int) (e.getX() * W / v.getWidth()), 0, W - 1);
-                              touchY = clamp((int) (e.getY() * H / v.getHeight()), 0, H - 1);
+                          float gain = (bw > 0 && v.getWidth() > 0) ? 1.5f * bw / v.getWidth() : 1.5f;
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  lastX = downX = e.getX(); lastY = downY = e.getY();
+                                  downT = e.getEventTime(); moved = false; accX = accY = 0;
+                                  break;
+                              case MotionEvent.ACTION_MOVE:
+                                  accX += (e.getX() - lastX) * gain; accY += (e.getY() - lastY) * gain;
+                                  lastX = e.getX(); lastY = e.getY();
+                                  if (Math.abs(e.getX() - downX) > 12 * d || Math.abs(e.getY() - downY) > 12 * d) moved = true;
+                                  int ix = (int) accX, iy = (int) accY;
+                                  if (ix != 0 || iy != 0) { accX -= ix; accY -= iy; nativeMouse(ix, iy, 0); }
+                                  break;
+                              case MotionEvent.ACTION_UP:
+                                  if (!moved && e.getEventTime() - downT < 250) click(1);
+                                  break;
+                              default: break;
                           }
                           return true;
                       }
                   });
-                  float d = a.getResources().getDisplayMetrics().density;
-                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams((int) (480 * d), (int) (300 * d), Gravity.CENTER);
-                  a.addContentView(screen, lp);
+
+                  LinearLayout row = new LinearLayout(a);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setBackgroundColor(0xFF202020);
+                  String[] labels = { "Enter", "Esc", "Up", "Dn", "Lf", "Rt", "Spc", "1", "2", "3", "R-clk", "X" };
+                  final int[] codes = { 10, 27, 1001, 1002, 1003, 1004, 32, '1', '2', '3', -1, -2 };
+                  for (int i = 0; i < labels.length; i++) {
+                      final int code = codes[i];
+                      row.addView(makeButton(a, labels[i], new View.OnClickListener() {
+                          @Override public void onClick(View v) {
+                              if (code == -1) click(2);
+                              else if (code == -2) { enabled = false; detach(); }
+                              else tapKey(code);
+                          }
+                      }), new LinearLayout.LayoutParams(0, (int) (34 * d), 1f));
+                  }
+
+                  root = new LinearLayout(a);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.addView(screen, new LinearLayout.LayoutParams((int) (480 * d), (int) (300 * d)));
+                  root.addView(row, new LinearLayout.LayoutParams((int) (480 * d), (int) (34 * d)));
+
+                  a.addContentView(root, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
                   attachedTo = a;
-                  Toast.makeText(a, "OS Mod: test screen", Toast.LENGTH_SHORT).show();
+                  Toast.makeText(a, "OS Mod: starting KolibriOS...", Toast.LENGTH_SHORT).show();
               }
 
               private static void detach() {
                   try {
-                      if (screen != null && screen.getParent() instanceof ViewGroup)
-                          ((ViewGroup) screen.getParent()).removeView(screen);
+                      if (root != null && root.getParent() instanceof ViewGroup)
+                          ((ViewGroup) root.getParent()).removeView(root);
                   } catch (Throwable ignored) { }
-                  screen = null; bmp = null; attachedTo = null;
+                  root = null; screen = null; bmp = null; bw = bh = 0; attachedTo = null;
               }
-
-              private static void draw() {
-                  if (bmp == null || screen == null) return;
-                  frame++;
-                  for (int y = 0; y < H; y++) {
-                      for (int x = 0; x < W; x++) {
-                          int r = (x + frame) & 255, g = y * 255 / H, b = 128;
-                          if (x == 0 || y == 0 || x == W - 1 || y == H - 1) { r = g = b = 255; }
-                          if (Math.abs(x - touchX) < 2 || Math.abs(y - touchY) < 2) { r = g = b = 255; }
-                          PIX[y * W + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                      }
-                  }
-                  bmp.setPixels(PIX, 0, W, 0, 0, W, H);
-                  screen.invalidate();
-              }
-
-              private static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
           }
           EOF_2
           mkdir -p native
-          cat > native/osmod.c <<'EOF_3'
-          /* Native shim for "OS Mod": same pattern as the Doom / Pojav mods.
-           * LeviLauncher System.load()s this lib and calls PLGetModRegistration(); we hand back the
-           * 5-pointer table and boot the Java part from a dex embedded in this library. */
+          cat > native/exports.map <<'EOF_3'
+          {
+            global:
+              PLGetModRegistration;
+              JNI_OnLoad;
+            local:
+              *;
+          };
+          EOF_3
+          mkdir -p native
+          cat > native/osgui.cc <<'EOF_4'
+          // "OS Mod" display plugin. build.sh copies this file over Bochs' gui/nogui.cc, so Bochs
+          // thinks it is using the "nogui" display but actually renders into memory that Java reads.
+          #define BX_PLUGGABLE
+
+          #include "bochs.h"
+          #include "iodev.h"
+          #include "gui.h"
+          #include "plugin.h"
+          #include "param_names.h"
+          #include <pthread.h>
+          #include <string.h>
+
+          #if BX_WITH_NOGUI
+          #include "icon_bochs.h"
+
+          #define OS_MAXW 1024
+          #define OS_MAXH 768
+
+          class bx_nogui_gui_c : public bx_gui_c {
+          public:
+            bx_nogui_gui_c (void) {}
+            DECLARE_GUI_VIRTUAL_METHODS()
+            DECLARE_GUI_NEW_VIRTUAL_METHODS()
+          #if BX_SHOW_IPS
+            void show_ips(Bit32u ips_count);
+          #endif
+          };
+
+          static bx_nogui_gui_c *theGui = NULL;
+          IMPLEMENT_GUI_PLUGIN_CODE(nogui)
+
+          #define LOG_THIS theGui->
+
+          // ---- shared state (emulator thread writes, Java thread reads) ----
+          static Bit32u os_fb[OS_MAXW * OS_MAXH];     // graphics modes: 0x00RRGGBB, pitch = host_xres
+          static Bit8u  os_text[OS_MAXW * OS_MAXH];   // text mode: palette indexes, pitch = guest_xres
+          static Bit32u os_pal[256];
+          static volatile int os_w = 640, os_h = 480;
+          static volatile int os_is_text = 1;
+
+          // ---- input queue (Java thread pushes, emulator thread pops in handle_events) ----
+          struct OsEvent { int type, a, b, c; };
+          static OsEvent q_buf[512];
+          static int q_head = 0, q_tail = 0;
+          static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
+
+          static void q_push(int type, int a, int b, int c)
+          {
+            pthread_mutex_lock(&q_lock);
+            int next = (q_tail + 1) % 512;
+            if (next != q_head) {
+              q_buf[q_tail].type = type; q_buf[q_tail].a = a; q_buf[q_tail].b = b; q_buf[q_tail].c = c;
+              q_tail = next;
+            }
+            pthread_mutex_unlock(&q_lock);
+          }
+
+          static bool q_pop(OsEvent *e)
+          {
+            bool ok = false;
+            pthread_mutex_lock(&q_lock);
+            if (q_head != q_tail) { *e = q_buf[q_head]; q_head = (q_head + 1) % 512; ok = true; }
+            pthread_mutex_unlock(&q_lock);
+            return ok;
+          }
+
+          // Java key codes: ASCII letters/digits/space, 10 enter, 27 esc, 8 backspace, 9 tab,
+          // 1001..1004 up/down/left/right, 1011..1022 F1..F12.  Returns -1 if unknown.
+          static int os_map_key(int c)
+          {
+            if (c >= 'a' && c <= 'z') return BX_KEY_A + (c - 'a');
+            if (c >= 'A' && c <= 'Z') return BX_KEY_A + (c - 'A');
+            if (c == '0') return BX_KEY_0;
+            if (c >= '1' && c <= '9') return BX_KEY_1 + (c - '1');
+            if (c >= 1011 && c <= 1022) return BX_KEY_F1 + (c - 1011);
+            switch (c) {
+              case ' ': return BX_KEY_SPACE;
+              case 10: case 13: return BX_KEY_ENTER;
+              case 27: return BX_KEY_ESC;
+              case 8: return BX_KEY_BACKSPACE;
+              case 9: return BX_KEY_TAB;
+              case '.': return BX_KEY_PERIOD;
+              case ',': return BX_KEY_COMMA;
+              case '-': return BX_KEY_MINUS;
+              case '/': return BX_KEY_SLASH;
+              case 1001: return BX_KEY_UP;
+              case 1002: return BX_KEY_DOWN;
+              case 1003: return BX_KEY_LEFT;
+              case 1004: return BX_KEY_RIGHT;
+            }
+            return -1;
+          }
+
+          extern "C" {
+
+          // Copies the current screen as ARGB ints into out[]. Returns (width << 16) | height, or 0.
+          int osmod_frame(unsigned int *out, int cap)
+          {
+            int w = os_w, h = os_h;
+            if (w <= 0 || h <= 0 || w * h > cap || w > OS_MAXW || h > OS_MAXH) return 0;
+            int n = w * h;
+            if (os_is_text) {
+              for (int i = 0; i < n; i++) out[i] = 0xFF000000u | os_pal[os_text[i]];
+            } else {
+              for (int i = 0; i < n; i++) out[i] = 0xFF000000u | os_fb[i];
+            }
+            return (w << 16) | h;
+          }
+
+          void osmod_mouse(int dx, int dy, int buttons) { q_push(1, dx, dy, buttons); }
+
+          void osmod_key(int code, int down)
+          {
+            int k = os_map_key(code);
+            if (k < 0) return;
+            q_push(2, (int)((Bit32u)k | (down ? BX_KEY_PRESSED : BX_KEY_RELEASED)), 0, 0);
+          }
+
+          } // extern "C"
+
+          void bx_nogui_gui_c::specific_init(int argc, char **argv, unsigned headerbar_y)
+          {
+            put("OSGUI");
+            UNUSED(headerbar_y);
+            UNUSED(bochs_icon_bits);
+
+            new_gfx_api = 1;          // we hand out our own framebuffer (see graphics_tile_info/get)
+            host_xres = 640;
+            host_yres = 480;
+            host_bpp = 32;
+            framebuffer = (Bit8u *)os_fb;
+            snapshot_mode = 1;        // start in text mode (BIOS boots in text mode)
+            snapshot_buffer = os_text;
+            guest_textmode = 1;
+            guest_xres = 720;
+            guest_yres = 400;
+
+            if (argc > 1) {
+              for (int i = 1; i < argc; i++) {
+                if (!parse_common_gui_options(argv[i], BX_GUI_OPT_HIDE_IPS)) {
+                  BX_PANIC(("Unknown osgui option '%s'", argv[i]));
+                }
+              }
+            }
+          }
+
+          void bx_nogui_gui_c::handle_events(void)
+          {
+            OsEvent e;
+            int n = 0;
+            while (n++ < 64 && q_pop(&e)) {
+              if (e.type == 1) {
+                bx_devices.mouse_motion(e.a, -e.b, 0, (unsigned)e.c, 0);
+              } else if (e.type == 2) {
+                DEV_kbd_gen_scancode((Bit32u)e.a);
+              }
+            }
+          }
+
+          void bx_nogui_gui_c::flush(void) {}
+          void bx_nogui_gui_c::clear_screen(void) {}
+
+          void bx_nogui_gui_c::text_update(Bit8u *old_text, Bit8u *new_text,
+                                unsigned long cursor_x, unsigned long cursor_y,
+                                bx_vga_tminfo_t *tm_info)
+          {
+            UNUSED(old_text); UNUSED(new_text); UNUSED(cursor_x); UNUSED(cursor_y); UNUSED(tm_info);
+          }
+
+          int bx_nogui_gui_c::get_clipboard_text(Bit8u **bytes, Bit32s *nbytes)
+          {
+            UNUSED(bytes); UNUSED(nbytes);
+            return 0;
+          }
+
+          int bx_nogui_gui_c::set_clipboard_text(char *text_snapshot, Bit32u len)
+          {
+            UNUSED(text_snapshot); UNUSED(len);
+            return 0;
+          }
+
+          bool bx_nogui_gui_c::palette_change(Bit8u index, Bit8u red, Bit8u green, Bit8u blue)
+          {
+            os_pal[index] = ((Bit32u)red << 16) | ((Bit32u)green << 8) | (Bit32u)blue;
+            return 1;   // ask the VGA code to redraw with the new colours
+          }
+
+          // Old tile API: used by planar/8-bit VGA modes. tile holds palette indexes.
+          void bx_nogui_gui_c::graphics_tile_update(Bit8u *tile, unsigned x0, unsigned y0)
+          {
+            for (unsigned r = 0; r < y_tilesize; r++) {
+              unsigned y = y0 + r;
+              if (y >= host_yres) break;
+              for (unsigned c = 0; c < x_tilesize; c++) {
+                unsigned x = x0 + c;
+                if (x >= host_xres) break;
+                os_fb[y * host_xres + x] = os_pal[tile[r * x_tilesize + c]];
+              }
+            }
+          }
+
+          // New tile API: VBE / high colour modes write straight into os_fb.
+          bx_svga_tileinfo_t *bx_nogui_gui_c::graphics_tile_info(bx_svga_tileinfo_t *info)
+          {
+            host_bpp = 32;
+            return bx_gui_c::graphics_tile_info(info);
+          }
+
+          Bit8u *bx_nogui_gui_c::graphics_tile_get(unsigned x, unsigned y, unsigned *w, unsigned *h)
+          {
+            return bx_gui_c::graphics_tile_get(x, y, w, h);
+          }
+
+          void bx_nogui_gui_c::graphics_tile_update_in_place(unsigned x, unsigned y, unsigned w, unsigned h)
+          {
+            UNUSED(x); UNUSED(y); UNUSED(w); UNUSED(h);   // pixels are already in os_fb
+          }
+
+          void bx_nogui_gui_c::dimension_update(unsigned x, unsigned y, unsigned fheight, unsigned fwidth, unsigned bpp)
+          {
+            if (x > OS_MAXW || y > OS_MAXH) return;
+            guest_textmode = (fheight > 0);
+            guest_xres = x;
+            guest_yres = y;
+            guest_bpp = bpp;
+            guest_fwidth = fwidth;
+            guest_fheight = fheight;
+            host_xres = x;
+            host_yres = y;
+            host_bpp = 32;
+            if (guest_textmode) {
+              snapshot_mode = 1;
+              snapshot_buffer = os_text;
+              memset(os_text, 0, (size_t)x * y);
+            } else {
+              snapshot_mode = 0;
+              snapshot_buffer = NULL;
+              memset(os_fb, 0, (size_t)x * y * 4);
+            }
+            os_w = (int)x;
+            os_h = (int)y;
+            os_is_text = guest_textmode ? 1 : 0;
+          }
+
+          unsigned bx_nogui_gui_c::create_bitmap(const unsigned char *bmap, unsigned xdim, unsigned ydim)
+          {
+            UNUSED(bmap); UNUSED(xdim); UNUSED(ydim);
+            return 0;
+          }
+
+          unsigned bx_nogui_gui_c::headerbar_bitmap(unsigned bmap_id, unsigned alignment, void (*f)(void))
+          {
+            UNUSED(bmap_id); UNUSED(alignment); UNUSED(f);
+            return 0;
+          }
+
+          void bx_nogui_gui_c::show_headerbar(void) {}
+
+          void bx_nogui_gui_c::replace_bitmap(unsigned hbar_id, unsigned bmap_id)
+          {
+            UNUSED(hbar_id); UNUSED(bmap_id);
+          }
+
+          void bx_nogui_gui_c::exit(void)
+          {
+            snapshot_buffer = NULL;
+            snapshot_mode = 0;
+          }
+
+          void bx_nogui_gui_c::mouse_enabled_changed_specific(bool val)
+          {
+            UNUSED(val);
+          }
+
+          #if BX_SHOW_IPS
+          void bx_nogui_gui_c::show_ips(Bit32u ips_count)
+          {
+            UNUSED(ips_count);
+          }
+          #endif
+
+          #endif /* if BX_WITH_NOGUI */
+          EOF_4
+          mkdir -p native
+          cat > native/osmod.c <<'EOF_5'
+          /* Native shim for "OS Mod" step 2: boots the embedded Java part (as in step 1) and runs Bochs
+           * (KolibriOS) in a background thread inside this same library. */
           #include <jni.h>
           #include <stdbool.h>
           #include <stddef.h>
           #include <stdlib.h>
           #include <string.h>
+          #include <unistd.h>
+          #include <pthread.h>
           #include <dlfcn.h>
           #include <android/log.h>
           #include "dex_blob.h"
@@ -155,6 +525,12 @@ jobs:
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OSMod", __VA_ARGS__)
           #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OSMod", __VA_ARGS__)
 
+          /* Bochs side (osgui.cc and main.cc) */
+          extern int main(int argc, char **argv);
+          extern int osmod_frame(unsigned int *out, int cap);
+          extern void osmod_mouse(int dx, int dy, int buttons);
+          extern void osmod_key(int code, int down);
+
           typedef bool (*lifecycle_fn)(void *instance, void *context);
           typedef struct { void *instance; lifecycle_fn load, enable, disable, unload; } ModRegistration;
 
@@ -162,7 +538,61 @@ jobs:
           static jclass g_boot;
           static jmethodID m_onLoad, m_onEnable, m_onDisable, m_onUnload;
           static int g_marker;
+          static char g_dir[1024];
+          static int g_started;
 
+          /* ---------- Bochs thread ---------- */
+          static void *emu_thread(void *arg)
+          {
+              (void)arg;
+              if (chdir(g_dir) != 0) LOGE("chdir(%s) failed", g_dir);
+              char *argv[] = { "bochs", "-q", "-f", "bochsrc.txt", NULL };
+              LOGI("starting Bochs in %s", g_dir);
+              int rc = main(4, argv);
+              LOGI("Bochs exited, rc=%d", rc);
+              return NULL;
+          }
+
+          /* ---------- JNI natives called from Bootstrap.java ---------- */
+          static void JNICALL jn_start(JNIEnv *env, jclass c, jstring dir)
+          {
+              (void)c;
+              if (g_started) return;
+              g_started = 1;
+              const char *s = (*env)->GetStringUTFChars(env, dir, NULL);
+              if (s) { strncpy(g_dir, s, sizeof g_dir - 1); (*env)->ReleaseStringUTFChars(env, dir, s); }
+              pthread_attr_t attr;
+              pthread_attr_init(&attr);
+              pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+              pthread_t t;
+              if (pthread_create(&t, &attr, emu_thread, NULL) != 0) LOGE("pthread_create failed");
+              else pthread_detach(t);
+          }
+
+          static jint JNICALL jn_frame(JNIEnv *env, jclass c, jintArray arr)
+          {
+              (void)c;
+              jsize n = (*env)->GetArrayLength(env, arr);
+              jint *p = (*env)->GetPrimitiveArrayCritical(env, arr, NULL);
+              if (!p) return 0;
+              int r = osmod_frame((unsigned int *)p, (int)n);
+              (*env)->ReleasePrimitiveArrayCritical(env, arr, p, 0);
+              return r;
+          }
+
+          static void JNICALL jn_mouse(JNIEnv *env, jclass c, jint dx, jint dy, jint buttons)
+          {
+              (void)env; (void)c;
+              osmod_mouse(dx, dy, buttons);
+          }
+
+          static void JNICALL jn_key(JNIEnv *env, jclass c, jint code, jboolean down)
+          {
+              (void)env; (void)c;
+              osmod_key(code, down ? 1 : 0);
+          }
+
+          /* ---------- loading the Java part (same pattern as step 1) ---------- */
           static JNIEnv *get_env(int *attached) {
               JNIEnv *env = NULL;
               *attached = 0;
@@ -227,6 +657,19 @@ jobs:
               if (check(env, "loadClass Bootstrap") || !boot) return 0;
 
               g_boot = (jclass)(*env)->NewGlobalRef(env, boot);
+
+              JNINativeMethod natives[] = {
+                  { "nativeStart", "(Ljava/lang/String;)V", (void *)jn_start },
+                  { "nativeFrame", "([I)I", (void *)jn_frame },
+                  { "nativeMouse", "(III)V", (void *)jn_mouse },
+                  { "nativeKey", "(IZ)V", (void *)jn_key },
+              };
+              if ((*env)->RegisterNatives(env, g_boot, natives, 4) != JNI_OK || check(env, "RegisterNatives")) {
+                  (*env)->DeleteGlobalRef(env, g_boot);
+                  g_boot = NULL;
+                  return 0;
+              }
+
               m_onLoad = (*env)->GetStaticMethodID(env, g_boot, "onLoad", "(Ljava/lang/String;)V");
               m_onEnable = (*env)->GetStaticMethodID(env, g_boot, "onEnable", "()V");
               m_onDisable = (*env)->GetStaticMethodID(env, g_boot, "onDisable", "()V");
@@ -274,35 +717,103 @@ jobs:
               reg.load = lc_load; reg.enable = lc_enable; reg.disable = lc_disable; reg.unload = lc_unload;
               return &reg;
           }
-          EOF_3
-          cat > build.sh <<'EOF_4'
+          EOF_5
+          cat > build.sh <<'EOF_6'
           set -euo pipefail
+          ROOT="$(pwd)"
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           ANDROID_JAR="$(ls -d "$SDK"/platforms/android-*/android.jar | sort -V | tail -1)"
           D8="$(ls -d "$SDK"/build-tools/*/d8 | sort -V | tail -1)"
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC="$BIN/aarch64-linux-android24-clang"
+          export CXX="$BIN/aarch64-linux-android24-clang++"
+          export AR="$BIN/llvm-ar"
+          export RANLIB="$BIN/llvm-ranlib"
           echo "android.jar=$ANDROID_JAR"; echo "d8=$D8"; echo "cc=$CC"
-          rm -rf build; mkdir -p build/stubs build/classes build/pkg
-          javac -source 8 -target 8 -Xlint:-options -cp "$ANDROID_JAR" -d build/stubs $(find stubs -name '*.java')
-          javac -source 8 -target 8 -Xlint:-options -cp "$ANDROID_JAR:build/stubs" -d build/classes $(find java -name '*.java')
+          rm -rf build; mkdir -p build/stubs build/classes build/pkg build/logs
+
+          # run NAME CMD...  -> output goes to build/logs/NAME.log, the tail is printed if the command fails
+          run() {
+            local name="$1"; shift
+            if ! "$@" > "$ROOT/build/logs/$name.log" 2>&1; then
+              echo "=== FAILED: $name (last 70 lines) ==="
+              tail -70 "$ROOT/build/logs/$name.log"
+              exit 1
+            fi
+            echo "ok: $name"
+          }
+
+          # ---- 1. Java part -> classes.dex -> C header ----
+          run javac_stubs javac -source 8 -target 8 -Xlint:-options -cp "$ANDROID_JAR" -d build/stubs $(find stubs -name '*.java')
+          run javac_main javac -source 8 -target 8 -Xlint:-options -cp "$ANDROID_JAR:build/stubs" -d build/classes $(find java -name '*.java')
           (cd build/classes && jar cf ../osmod.jar .)
-          "$D8" --lib "$ANDROID_JAR" --min-api 24 --output build build/osmod.jar
-          ls -la build/classes.dex
+          run d8 "$D8" --lib "$ANDROID_JAR" --min-api 24 --output build build/osmod.jar
           python3 - <<'PY'
           d = open('build/classes.dex', 'rb').read()
           rows = [', '.join('0x%02x' % b for b in d[i:i+16]) for i in range(0, len(d), 16)]
           open('build/dex_blob.h', 'w').write('static const unsigned char OSMOD_DEX[] = {\n' + ',\n'.join(rows) + '\n};\nstatic const unsigned OSMOD_DEX_LEN = %d;\n' % len(d))
           PY
-          "$CC" -shared -fPIC -O2 -fvisibility=hidden -Wall -Wl,-z,max-page-size=16384 -Ibuild -o build/pkg/libOSMod.so native/osmod.c -llog -ldl
+
+          # ---- 2. Bochs (pinned commit), with our display plugin replacing gui/nogui.cc ----
+          mkdir -p Bochs && cd Bochs
+          git init -q . && git remote add origin https://github.com/bochs-emu/Bochs.git
+          run git_fetch git fetch --depth 1 origin 9246feadd492cbd5570a740ca36c670987e9a309
+          git checkout -q FETCH_HEAD
+          cd bochs
+          cp "$ROOT/native/osgui.cc" gui/nogui.cc
+          export CXXFLAGS="-O2 -fPIC" CFLAGS="-O2 -fPIC"
+          run configure ./configure --host=aarch64-linux-android --with-nogui --enable-cpu-level=6 --enable-fpu --enable-pci --disable-docbook --disable-show-ips
+          run make_bochs make -j4 bochs
+          echo "--- built objects:"; ls -la *.o iodev/*.a iodev/display/*.a gui/*.a | head -30
+
+          # ---- 3. link everything + our shim into one shared library ----
+          run compile_shim "$CC" -c -fPIC -O2 -fvisibility=hidden -Wall -I"$ROOT/build" -o "$ROOT/build/osmod.o" "$ROOT/native/osmod.c"
+          run link_so "$CXX" -shared -o "$ROOT/build/pkg/libOSMod.so" -O2 -fPIC -static-libstdc++ \
+            -Wl,--version-script="$ROOT/native/exports.map" -Wl,-z,max-page-size=16384 \
+            -Wl,--start-group "$ROOT/build/osmod.o" logio.o main.o config.o pc_system.o osdep.o plugin.o crc.o bxthread.o \
+            iodev/libiodev.a iodev/display/libdisplay.a iodev/hdimage/libhdimage.a cpu/libcpu.a cpu/cpudb/libcpudb.a \
+            memory/libmemory.a gui/libgui.a cpu/fpu/libfpu.a cpu/softfloat3e/libsoftfloat.a -Wl,--end-group -llog -ldl -lm
+
+          # ---- 4. package: BIOS files, KolibriOS image, config ----
+          VGA="$(find bios/VGABIOS-lgpl -maxdepth 1 -type f \( -name 'VGABIOS-lgpl-latest' -o -name 'VGABIOS-lgpl-latest.bin' \) | head -1)"
+          if [ -z "$VGA" ]; then echo "VGA BIOS not found:"; ls -la bios/VGABIOS-lgpl; exit 1; fi
+          cp bios/BIOS-bochs-latest "$ROOT/build/pkg/BIOS-bochs-latest"
+          cp "$VGA" "$ROOT/build/pkg/$(basename "$VGA")"
+          IMG="$(ls "$ROOT"/*.img | head -1)"
+          cp "$IMG" "$ROOT/build/pkg/kolibri.img"
+          cat > "$ROOT/build/pkg/bochsrc.txt" <<RC
+          romimage: file=BIOS-bochs-latest
+          vgaromimage: file=$(basename "$VGA")
+          megs: 64
+          cpu: count=1, ips=40000000
+          vga: extension=vbe, update_freq=10
+          display_library: nogui
+          boot: floppy
+          floppya: 1_44=kolibri.img, status=inserted, write_protected=1
+          mouse: type=ps2, enabled=1
+          keyboard: type=mf
+          log: /dev/null
+          panic: action=report
+          error: action=report
+          info: action=ignore
+          debug: action=ignore
+          RC
+          cd "$ROOT"
           cp package/manifest.json build/pkg/manifest.json
           file build/pkg/libOSMod.so
           (cd build/pkg && zip -r ../OSMod.levipack .)
-          ls -la build/OSMod.levipack
-          EOF_4
-      - name: คอมไพล์เป็น .levipack
+          ls -la build/OSMod.levipack build/pkg
+          EOF_6
+      - name: คอมไพล์ Bochs + mod เป็น .levipack
         run: bash build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: OSMod-levipack
           path: build/OSMod.levipack
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: build/logs
+          if-no-files-found: ignore
