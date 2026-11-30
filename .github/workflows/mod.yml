@@ -1,0 +1,308 @@
+name: mod
+on: [workflow_dispatch]
+jobs:
+  mod:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: เขียนไฟล์ซอร์สของ mod
+        run: |
+          mkdir -p stubs/org/levimc/launcher/core/minecraft
+          cat > stubs/org/levimc/launcher/core/minecraft/MinecraftActivityState.java <<'EOF_0'
+          package org.levimc.launcher.core.minecraft;
+          public final class MinecraftActivityState {
+              public static android.app.Activity getCurrentActivity() { return null; }
+          }
+          EOF_0
+          mkdir -p package
+          cat > package/manifest.json <<'EOF_1'
+          {
+            "type": "preload-native",
+            "name": "OS Mod",
+            "author": "DarkmanMint",
+            "description": "KolibriOS inside Minecraft - step 1: test screen with touch",
+            "version": "0.0.1",
+            "entry": "libOSMod.so",
+            "icon": "",
+            "minecraft_versions": []
+          }
+          EOF_1
+          mkdir -p java/com/osmod
+          cat > java/com/osmod/Bootstrap.java <<'EOF_2'
+          package com.osmod;
+
+          import android.app.Activity;
+          import android.graphics.Bitmap;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.Log;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.Toast;
+          import org.levimc.launcher.core.minecraft.MinecraftActivityState;
+
+          /** Step 1: a test "screen" (moving colours) drawn over Minecraft; touching it moves a white cross. */
+          public final class Bootstrap {
+              private static final String TAG = "OSMod";
+              private static final Handler MAIN = new Handler(Looper.getMainLooper());
+              private static final int W = 320, H = 200;
+              private static final int[] PIX = new int[W * H];
+
+              private static boolean enabled, ticking;
+              private static Activity attachedTo;
+              private static ImageView screen;
+              private static Bitmap bmp;
+              private static int frame, touchX = W / 2, touchY = H / 2;
+
+              private Bootstrap() {}
+
+              public static void onLoad(String libPath) { Log.i(TAG, "loaded from " + libPath); }
+
+              public static void onEnable() {
+                  MAIN.post(new Runnable() { @Override public void run() {
+                      enabled = true;
+                      if (!ticking) { ticking = true; MAIN.post(TICK); }
+                  }});
+              }
+
+              public static void onDisable() {
+                  MAIN.post(new Runnable() { @Override public void run() { enabled = false; detach(); } });
+              }
+
+              public static void onUnload() { onDisable(); }
+
+              private static final Runnable TICK = new Runnable() {
+                  @Override public void run() {
+                      try { tick(); } catch (Throwable t) { Log.e(TAG, "tick failed", t); }
+                      if (enabled) MAIN.postDelayed(this, 40); else ticking = false;
+                  }
+              };
+
+              private static void tick() {
+                  Activity a = MinecraftActivityState.getCurrentActivity();
+                  if (a == null || a.isFinishing() || a.isDestroyed()) { detach(); return; }
+                  if (a != attachedTo) attach(a);
+                  draw();
+              }
+
+              private static void attach(Activity a) {
+                  detach();
+                  bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+                  screen = new ImageView(a);
+                  screen.setScaleType(ImageView.ScaleType.FIT_XY);
+                  screen.setImageBitmap(bmp);
+                  screen.setOnTouchListener(new View.OnTouchListener() {
+                      @Override public boolean onTouch(View v, MotionEvent e) {
+                          if (v.getWidth() > 0 && v.getHeight() > 0) {
+                              touchX = clamp((int) (e.getX() * W / v.getWidth()), 0, W - 1);
+                              touchY = clamp((int) (e.getY() * H / v.getHeight()), 0, H - 1);
+                          }
+                          return true;
+                      }
+                  });
+                  float d = a.getResources().getDisplayMetrics().density;
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams((int) (480 * d), (int) (300 * d), Gravity.CENTER);
+                  a.addContentView(screen, lp);
+                  attachedTo = a;
+                  Toast.makeText(a, "OS Mod: test screen", Toast.LENGTH_SHORT).show();
+              }
+
+              private static void detach() {
+                  try {
+                      if (screen != null && screen.getParent() instanceof ViewGroup)
+                          ((ViewGroup) screen.getParent()).removeView(screen);
+                  } catch (Throwable ignored) { }
+                  screen = null; bmp = null; attachedTo = null;
+              }
+
+              private static void draw() {
+                  if (bmp == null || screen == null) return;
+                  frame++;
+                  for (int y = 0; y < H; y++) {
+                      for (int x = 0; x < W; x++) {
+                          int r = (x + frame) & 255, g = y * 255 / H, b = 128;
+                          if (x == 0 || y == 0 || x == W - 1 || y == H - 1) { r = g = b = 255; }
+                          if (Math.abs(x - touchX) < 2 || Math.abs(y - touchY) < 2) { r = g = b = 255; }
+                          PIX[y * W + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                      }
+                  }
+                  bmp.setPixels(PIX, 0, W, 0, 0, W, H);
+                  screen.invalidate();
+              }
+
+              private static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+          }
+          EOF_2
+          mkdir -p native
+          cat > native/osmod.c <<'EOF_3'
+          /* Native shim for "OS Mod": same pattern as the Doom / Pojav mods.
+           * LeviLauncher System.load()s this lib and calls PLGetModRegistration(); we hand back the
+           * 5-pointer table and boot the Java part from a dex embedded in this library. */
+          #include <jni.h>
+          #include <stdbool.h>
+          #include <stddef.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <dlfcn.h>
+          #include <android/log.h>
+          #include "dex_blob.h"
+
+          #define EXPORT __attribute__((visibility("default")))
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OSMod", __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OSMod", __VA_ARGS__)
+
+          typedef bool (*lifecycle_fn)(void *instance, void *context);
+          typedef struct { void *instance; lifecycle_fn load, enable, disable, unload; } ModRegistration;
+
+          static JavaVM *g_vm;
+          static jclass g_boot;
+          static jmethodID m_onLoad, m_onEnable, m_onDisable, m_onUnload;
+          static int g_marker;
+
+          static JNIEnv *get_env(int *attached) {
+              JNIEnv *env = NULL;
+              *attached = 0;
+              if (!g_vm) return NULL;
+              jint r = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
+              if (r == JNI_OK) return env;
+              if (r == JNI_EDETACHED && (*g_vm)->AttachCurrentThread(g_vm, &env, NULL) == JNI_OK) { *attached = 1; return env; }
+              return NULL;
+          }
+
+          static int check(JNIEnv *env, const char *what) {
+              if ((*env)->ExceptionCheck(env)) {
+                  LOGE("JNI exception during: %s", what);
+                  (*env)->ExceptionDescribe(env);
+                  (*env)->ExceptionClear(env);
+                  return 1;
+              }
+              return 0;
+          }
+
+          static jobject app_loader(JNIEnv *env) {
+              jobject loader = NULL;
+              jclass clsClass = (*env)->FindClass(env, "java/lang/Class");
+              jmethodID getCL = (*env)->GetMethodID(env, clsClass, "getClassLoader", "()Ljava/lang/ClassLoader;");
+              jclass mm = (*env)->FindClass(env, "org/levimc/launcher/core/mods/ModManager");
+              if (check(env, "FindClass ModManager")) mm = NULL;
+              if (mm) loader = (*env)->CallObjectMethod(env, mm, getCL);
+              if (check(env, "ModManager.getClassLoader")) loader = NULL;
+              if (!loader) {
+                  jclass th = (*env)->FindClass(env, "java/lang/Thread");
+                  jmethodID cur = (*env)->GetStaticMethodID(env, th, "currentThread", "()Ljava/lang/Thread;");
+                  jmethodID gcl = (*env)->GetMethodID(env, th, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
+                  jobject t = (*env)->CallStaticObjectMethod(env, th, cur);
+                  if (t) loader = (*env)->CallObjectMethod(env, t, gcl);
+                  check(env, "context class loader");
+              }
+              return loader;
+          }
+
+          static int ensure_java(JNIEnv *env) {
+              if (g_boot) return 1;
+              jobject parent = app_loader(env);
+              if (!parent) { LOGE("no parent class loader"); return 0; }
+
+              unsigned char *mem = (unsigned char *)malloc(OSMOD_DEX_LEN);
+              if (!mem) return 0;
+              memcpy(mem, OSMOD_DEX, OSMOD_DEX_LEN);   /* never freed on purpose: ART keeps using it */
+              jobject bb = (*env)->NewDirectByteBuffer(env, mem, (jlong)OSMOD_DEX_LEN);
+              if (check(env, "NewDirectByteBuffer") || !bb) return 0;
+
+              jclass imc = (*env)->FindClass(env, "dalvik/system/InMemoryDexClassLoader");
+              if (check(env, "FindClass InMemoryDexClassLoader") || !imc) return 0;
+              jmethodID ctor = (*env)->GetMethodID(env, imc, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+              if (check(env, "InMemoryDexClassLoader.<init>") || !ctor) return 0;
+              jobject loader = (*env)->NewObject(env, imc, ctor, bb, parent);
+              if (check(env, "new InMemoryDexClassLoader") || !loader) return 0;
+
+              jclass clClass = (*env)->FindClass(env, "java/lang/ClassLoader");
+              jmethodID loadClass = (*env)->GetMethodID(env, clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+              jstring name = (*env)->NewStringUTF(env, "com.osmod.Bootstrap");
+              jobject boot = (*env)->CallObjectMethod(env, loader, loadClass, name);
+              if (check(env, "loadClass Bootstrap") || !boot) return 0;
+
+              g_boot = (jclass)(*env)->NewGlobalRef(env, boot);
+              m_onLoad = (*env)->GetStaticMethodID(env, g_boot, "onLoad", "(Ljava/lang/String;)V");
+              m_onEnable = (*env)->GetStaticMethodID(env, g_boot, "onEnable", "()V");
+              m_onDisable = (*env)->GetStaticMethodID(env, g_boot, "onDisable", "()V");
+              m_onUnload = (*env)->GetStaticMethodID(env, g_boot, "onUnload", "()V");
+              if (check(env, "resolve Bootstrap methods") || !m_onLoad || !m_onEnable || !m_onDisable || !m_onUnload) {
+                  (*env)->DeleteGlobalRef(env, g_boot);
+                  g_boot = NULL;
+                  return 0;
+              }
+              LOGI("java part loaded (%u byte dex)", (unsigned)OSMOD_DEX_LEN);
+              return 1;
+          }
+
+          static bool call_void(jmethodID *which, int needs_path) {
+              int attached;
+              JNIEnv *env = get_env(&attached);
+              if (!env) { LOGE("no JNIEnv"); return false; }
+              bool ok = ensure_java(env) != 0;
+              if (ok) {
+                  if (needs_path) {
+                      Dl_info info;
+                      memset(&info, 0, sizeof info);
+                      dladdr((void *)&g_marker, &info);
+                      jstring path = (*env)->NewStringUTF(env, info.dli_fname ? info.dli_fname : "");
+                      (*env)->CallStaticVoidMethod(env, g_boot, *which, path);
+                  } else {
+                      (*env)->CallStaticVoidMethod(env, g_boot, *which);
+                  }
+                  ok = !check(env, "Bootstrap call");
+              }
+              if (attached) (*g_vm)->DetachCurrentThread(g_vm);
+              return ok;
+          }
+
+          static bool lc_load(void *i, void *c) { (void)i; (void)c; return call_void(&m_onLoad, 1); }
+          static bool lc_enable(void *i, void *c) { (void)i; (void)c; return call_void(&m_onEnable, 0); }
+          static bool lc_disable(void *i, void *c) { (void)i; (void)c; if (!g_boot) return true; call_void(&m_onDisable, 0); return true; }
+          static bool lc_unload(void *i, void *c) { (void)i; (void)c; if (!g_boot) return true; call_void(&m_onUnload, 0); return true; }
+
+          EXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) { (void)reserved; g_vm = vm; return JNI_VERSION_1_6; }
+
+          EXPORT ModRegistration *PLGetModRegistration(void) {
+              static ModRegistration reg;
+              reg.instance = &g_marker;
+              reg.load = lc_load; reg.enable = lc_enable; reg.disable = lc_disable; reg.unload = lc_unload;
+              return &reg;
+          }
+          EOF_3
+          cat > build.sh <<'EOF_4'
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ANDROID_JAR="$(ls -d "$SDK"/platforms/android-*/android.jar | sort -V | tail -1)"
+          D8="$(ls -d "$SDK"/build-tools/*/d8 | sort -V | tail -1)"
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          echo "android.jar=$ANDROID_JAR"; echo "d8=$D8"; echo "cc=$CC"
+          rm -rf build; mkdir -p build/stubs build/classes build/pkg
+          javac -source 8 -target 8 -Xlint:-options -cp "$ANDROID_JAR" -d build/stubs $(find stubs -name '*.java')
+          javac -source 8 -target 8 -Xlint:-options -cp "$ANDROID_JAR:build/stubs" -d build/classes $(find java -name '*.java')
+          (cd build/classes && jar cf ../osmod.jar .)
+          "$D8" --lib "$ANDROID_JAR" --min-api 24 --output build build/osmod.jar
+          ls -la build/classes.dex
+          python3 - <<'PY'
+          d = open('build/classes.dex', 'rb').read()
+          rows = [', '.join('0x%02x' % b for b in d[i:i+16]) for i in range(0, len(d), 16)]
+          open('build/dex_blob.h', 'w').write('static const unsigned char OSMOD_DEX[] = {\n' + ',\n'.join(rows) + '\n};\nstatic const unsigned OSMOD_DEX_LEN = %d;\n' % len(d))
+          PY
+          "$CC" -shared -fPIC -O2 -fvisibility=hidden -Wall -Wl,-z,max-page-size=16384 -Ibuild -o build/pkg/libOSMod.so native/osmod.c -llog -ldl
+          cp package/manifest.json build/pkg/manifest.json
+          file build/pkg/libOSMod.so
+          (cd build/pkg && zip -r ../OSMod.levipack .)
+          ls -la build/OSMod.levipack
+          EOF_4
+      - name: คอมไพล์เป็น .levipack
+        run: bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OSMod-levipack
+          path: build/OSMod.levipack
