@@ -1,0 +1,12 @@
+name: build
+on: [workflow_dispatch]
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ดึงโค้ด Bochs
+        run: |
+          git clone --depth 1 https://github.com/bochs-emu/Bochs.git
+          ls Bochs/bochs | head -50
+          ls -la kolibri.img
