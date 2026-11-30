@@ -20,8 +20,8 @@ jobs:
             "type": "preload-native",
             "name": "OS Mod",
             "author": "DarkmanMint",
-            "description": "KolibriOS inside Minecraft - step 2: Bochs + KolibriOS",
-            "version": "0.0.2",
+            "description": "KolibriOS inside Minecraft - step 3: keyboard, drag, resize, saved disk",
+            "version": "0.0.3",
             "entry": "libOSMod.so",
             "icon": "",
             "minecraft_versions": []
@@ -45,22 +45,36 @@ jobs:
           import android.widget.FrameLayout;
           import android.widget.ImageView;
           import android.widget.LinearLayout;
+          import android.widget.TextView;
           import android.widget.Toast;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
           import org.levimc.launcher.core.minecraft.MinecraftActivityState;
 
-          /** Step 2: shows the Bochs (KolibriOS) screen; dragging = touchpad mouse, tap = click, buttons = keys. */
+          /**
+           * Step 3: Bochs/KolibriOS overlay with a movable + resizable window, full on-screen keyboard,
+           * drag mode, and a writable data disk kept in the app's private files folder.
+           */
           public final class Bootstrap {
               private static final String TAG = "OSMod";
+              private static final String VERSION = "0.0.3";
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
               private static final int[] BUF = new int[1024 * 768];
 
               private static String dir = "";
               private static boolean enabled, ticking, started;
               private static Activity attachedTo;
-              private static LinearLayout root;
+              private static LinearLayout panel;
+              private static LinearLayout kbd;
               private static ImageView screen;
+              private static Button dragBtn;
               private static Bitmap bmp;
               private static int bw, bh;
+              private static float scale = 1.0f;
+              private static boolean dragMode, shiftOn, ctrlOn, altOn;
 
               private static float lastX, lastY, downX, downY, accX, accY;
               private static long downT;
@@ -82,10 +96,6 @@ jobs:
               public static void onEnable() {
                   MAIN.post(new Runnable() { @Override public void run() {
                       enabled = true;
-                      if (!started) {
-                          started = true;
-                          try { nativeStart(dir); } catch (Throwable t) { Log.e(TAG, "nativeStart failed", t); }
-                      }
                       if (!ticking) { ticking = true; MAIN.post(TICK); }
                   }});
               }
@@ -95,6 +105,71 @@ jobs:
               }
 
               public static void onUnload() { onDisable(); }
+
+              // ------------------------------------------------------------------ emulator start
+
+              private static void copyFile(File from, File to) throws Exception {
+                  InputStream in = new FileInputStream(from);
+                  try {
+                      OutputStream out = new FileOutputStream(to);
+                      try {
+                          byte[] b = new byte[65536];
+                          int n;
+                          while ((n = in.read(b)) > 0) out.write(b, 0, n);
+                      } finally { out.close(); }
+                  } finally { in.close(); }
+              }
+
+              private static void writeText(File f, String text) throws Exception {
+                  OutputStream out = new FileOutputStream(f);
+                  try { out.write(text.getBytes("UTF-8")); } finally { out.close(); }
+              }
+
+              private static void startEmulator(final Activity a) {
+                  final String modDir = dir;
+                  final File data = new File(a.getFilesDir(), "osmod");
+                  new Thread(new Runnable() { @Override public void run() {
+                      try {
+                          data.mkdirs();
+                          File stamp = new File(data, "stamp");
+                          String have = "";
+                          if (stamp.exists()) {
+                              byte[] sb = new byte[64];
+                              FileInputStream fi = new FileInputStream(stamp);
+                              int n = fi.read(sb);
+                              fi.close();
+                              have = n > 0 ? new String(sb, 0, n, "UTF-8") : "";
+                          }
+                          File floppy = new File(data, "kolibri.img");
+                          File disk = new File(data, "disk.img");
+                          if (!have.equals(VERSION) || !floppy.exists()) copyFile(new File(modDir, "kolibri.img"), floppy);
+                          if (!disk.exists()) copyFile(new File(modDir, "disk.img"), disk);
+                          writeText(stamp, VERSION);
+                          String rc = "romimage: file=" + modDir + "/BIOS-bochs-latest\n"
+                                  + "vgaromimage: file=" + modDir + "/VGABIOS\n"
+                                  + "megs: 64\n"
+                                  + "cpu: count=1, ips=40000000\n"
+                                  + "vga: extension=vbe, update_freq=10\n"
+                                  + "display_library: nogui\n"
+                                  + "boot: floppy\n"
+                                  + "floppya: 1_44=" + floppy.getAbsolutePath() + ", status=inserted\n"
+                                  + "ata0-master: type=disk, path=" + disk.getAbsolutePath() + ", mode=flat\n"
+                                  + "mouse: type=ps2, enabled=1\n"
+                                  + "keyboard: type=mf\n"
+                                  + "log: /dev/null\n"
+                                  + "panic: action=report\n"
+                                  + "error: action=report\n"
+                                  + "info: action=ignore\n"
+                                  + "debug: action=ignore\n";
+                          writeText(new File(data, "bochsrc.txt"), rc);
+                          nativeStart(data.getAbsolutePath());
+                      } catch (Throwable t) {
+                          Log.e(TAG, "startEmulator failed", t);
+                      }
+                  }}, "osmod-prepare").start();
+              }
+
+              // ------------------------------------------------------------------ frame loop
 
               private static final Runnable TICK = new Runnable() {
                   @Override public void run() {
@@ -106,6 +181,7 @@ jobs:
               private static void tick() {
                   Activity a = MinecraftActivityState.getCurrentActivity();
                   if (a == null || a.isFinishing() || a.isDestroyed()) { detach(); return; }
+                  if (!started) { started = true; startEmulator(a); }
                   if (a != attachedTo) attach(a);
                   if (screen == null) return;
                   int r = nativeFrame(BUF);
@@ -120,9 +196,11 @@ jobs:
                   screen.invalidate();
               }
 
+              // ------------------------------------------------------------------ input helpers
+
               private static void tapKey(final int code) {
                   nativeKey(code, true);
-                  MAIN.postDelayed(new Runnable() { @Override public void run() { nativeKey(code, false); } }, 70);
+                  MAIN.postDelayed(new Runnable() { @Override public void run() { nativeKey(code, false); } }, 60);
               }
 
               private static void click(final int button) {
@@ -130,11 +208,13 @@ jobs:
                   MAIN.postDelayed(new Runnable() { @Override public void run() { nativeMouse(0, 0, 0); } }, 70);
               }
 
-              private static Button makeButton(Activity a, String label, View.OnClickListener l) {
+              private static Button makeButton(Activity a, String label, int textSp, View.OnClickListener l) {
                   Button b = new Button(a);
                   b.setText(label);
                   b.setAllCaps(false);
-                  b.setTextSize(11);
+                  b.setTextSize(textSp);
+                  b.setTextColor(Color.WHITE);
+                  b.setBackgroundColor(0xFF444444);
                   b.setMinWidth(0);
                   b.setMinimumWidth(0);
                   b.setMinHeight(0);
@@ -142,6 +222,84 @@ jobs:
                   b.setPadding(2, 2, 2, 2);
                   b.setOnClickListener(l);
                   return b;
+              }
+
+              private static int keyCode(String k) {
+                  switch (k) {
+                      case "Bksp": return 8;
+                      case "Shift": return 1031;
+                      case "Ctrl": return 1032;
+                      case "Alt": return 1033;
+                      case "Tab": return 9;
+                      case "Space": return 32;
+                      case "Enter": return 10;
+                      case "Del": return 1034;
+                      case "Up": return 1001;
+                      case "Dn": return 1002;
+                      case "Lf": return 1003;
+                      case "Rt": return 1004;
+                      case "Esc": return 27;
+                      default: return k.charAt(0);
+                  }
+              }
+
+              // ------------------------------------------------------------------ keyboard window
+
+              private static final String[][] ROWS = {
+                  {"Esc", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "Bksp"},
+                  {"Tab", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]"},
+                  {"a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "Enter"},
+                  {"Shift", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/", "Del"},
+                  {"Ctrl", "Alt", "Space", "Up", "Dn", "Lf", "Rt"}
+              };
+
+              private static void showKeyboard(final Activity a) {
+                  if (kbd != null) return;
+                  final float d = a.getResources().getDisplayMetrics().density;
+                  kbd = new LinearLayout(a);
+                  kbd.setOrientation(LinearLayout.VERTICAL);
+                  kbd.setBackgroundColor(0xDD101010);
+                  for (int r = 0; r < ROWS.length; r++) {
+                      LinearLayout row = new LinearLayout(a);
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      for (int c = 0; c < ROWS[r].length; c++) {
+                          final String label = ROWS[r][c];
+                          final int code = keyCode(label);
+                          float weight = label.equals("Space") ? 5f : (label.length() > 1 ? 1.6f : 1f);
+                          row.addView(makeButton(a, label, 11, new View.OnClickListener() {
+                              @Override public void onClick(View v) {
+                                  if (code == 1031) { shiftOn = !shiftOn; nativeKey(code, shiftOn); v.setBackgroundColor(shiftOn ? 0xFF3A7A3A : 0xFF444444); }
+                                  else if (code == 1032) { ctrlOn = !ctrlOn; nativeKey(code, ctrlOn); v.setBackgroundColor(ctrlOn ? 0xFF3A7A3A : 0xFF444444); }
+                                  else if (code == 1033) { altOn = !altOn; nativeKey(code, altOn); v.setBackgroundColor(altOn ? 0xFF3A7A3A : 0xFF444444); }
+                                  else tapKey(code);
+                              }
+                          }), new LinearLayout.LayoutParams(0, (int) (34 * d), weight));
+                      }
+                      kbd.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (34 * d)));
+                  }
+                  int w = Math.min(a.getResources().getDisplayMetrics().widthPixels, (int) (720 * d));
+                  a.addContentView(kbd, new FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+              }
+
+              private static void hideKeyboard() {
+                  try {
+                      if (shiftOn) { shiftOn = false; nativeKey(1031, false); }
+                      if (ctrlOn) { ctrlOn = false; nativeKey(1032, false); }
+                      if (altOn) { altOn = false; nativeKey(1033, false); }
+                      if (kbd != null && kbd.getParent() instanceof ViewGroup) ((ViewGroup) kbd.getParent()).removeView(kbd);
+                  } catch (Throwable ignored) { }
+                  kbd = null;
+              }
+
+              // ------------------------------------------------------------------ main window
+
+              private static void applySize(float d) {
+                  if (screen == null) return;
+                  ViewGroup.LayoutParams lp = screen.getLayoutParams();
+                  lp.width = (int) (480 * scale * d);
+                  lp.height = (int) (300 * scale * d);
+                  screen.setLayoutParams(lp);
               }
 
               private static void attach(final Activity a) {
@@ -154,20 +312,25 @@ jobs:
                   screen.setOnTouchListener(new View.OnTouchListener() {
                       @Override public boolean onTouch(View v, MotionEvent e) {
                           float gain = (bw > 0 && v.getWidth() > 0) ? 1.5f * bw / v.getWidth() : 1.5f;
+                          int held = dragMode ? 1 : 0;
                           switch (e.getActionMasked()) {
                               case MotionEvent.ACTION_DOWN:
                                   lastX = downX = e.getX(); lastY = downY = e.getY();
                                   downT = e.getEventTime(); moved = false; accX = accY = 0;
+                                  if (dragMode) nativeMouse(0, 0, 1);
                                   break;
-                              case MotionEvent.ACTION_MOVE:
+                              case MotionEvent.ACTION_MOVE: {
                                   accX += (e.getX() - lastX) * gain; accY += (e.getY() - lastY) * gain;
                                   lastX = e.getX(); lastY = e.getY();
                                   if (Math.abs(e.getX() - downX) > 12 * d || Math.abs(e.getY() - downY) > 12 * d) moved = true;
                                   int ix = (int) accX, iy = (int) accY;
-                                  if (ix != 0 || iy != 0) { accX -= ix; accY -= iy; nativeMouse(ix, iy, 0); }
+                                  if (ix != 0 || iy != 0) { accX -= ix; accY -= iy; nativeMouse(ix, iy, held); }
                                   break;
+                              }
                               case MotionEvent.ACTION_UP:
-                                  if (!moved && e.getEventTime() - downT < 250) click(1);
+                              case MotionEvent.ACTION_CANCEL:
+                                  if (dragMode) nativeMouse(0, 0, 0);
+                                  else if (!moved && e.getEventTime() - downT < 250) click(1);
                                   break;
                               default: break;
                           }
@@ -175,39 +338,87 @@ jobs:
                       }
                   });
 
-                  LinearLayout row = new LinearLayout(a);
-                  row.setOrientation(LinearLayout.HORIZONTAL);
-                  row.setBackgroundColor(0xFF202020);
-                  String[] labels = { "Enter", "Esc", "Up", "Dn", "Lf", "Rt", "Spc", "1", "2", "3", "R-clk", "X" };
-                  final int[] codes = { 10, 27, 1001, 1002, 1003, 1004, 32, '1', '2', '3', -1, -2 };
-                  for (int i = 0; i < labels.length; i++) {
-                      final int code = codes[i];
-                      row.addView(makeButton(a, labels[i], new View.OnClickListener() {
-                          @Override public void onClick(View v) {
-                              if (code == -1) click(2);
-                              else if (code == -2) { enabled = false; detach(); }
-                              else tapKey(code);
+                  // title bar: drag handle on the left, buttons on the right
+                  LinearLayout title = new LinearLayout(a);
+                  title.setOrientation(LinearLayout.HORIZONTAL);
+                  title.setBackgroundColor(0xFF303030);
+
+                  TextView handle = new TextView(a);
+                  handle.setText(":: OS Mod (hold here to move)");
+                  handle.setTextColor(Color.WHITE);
+                  handle.setTextSize(11);
+                  handle.setGravity(Gravity.CENTER_VERTICAL);
+                  handle.setPadding((int) (6 * d), 0, 0, 0);
+                  handle.setSingleLine(true);
+                  handle.setOnTouchListener(new View.OnTouchListener() {
+                      private float sx, sy, tx, ty;
+                      @Override public boolean onTouch(View v, MotionEvent e) {
+                          if (panel == null) return true;
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  sx = e.getRawX(); sy = e.getRawY();
+                                  tx = panel.getTranslationX(); ty = panel.getTranslationY();
+                                  break;
+                              case MotionEvent.ACTION_MOVE:
+                                  panel.setTranslationX(tx + e.getRawX() - sx);
+                                  panel.setTranslationY(ty + e.getRawY() - sy);
+                                  break;
+                              default: break;
                           }
-                      }), new LinearLayout.LayoutParams(0, (int) (34 * d), 1f));
-                  }
+                          return true;
+                      }
+                  });
+                  title.addView(handle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
-                  root = new LinearLayout(a);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.addView(screen, new LinearLayout.LayoutParams((int) (480 * d), (int) (300 * d)));
-                  root.addView(row, new LinearLayout.LayoutParams((int) (480 * d), (int) (34 * d)));
+                  title.addView(makeButton(a, "KB", 11, new View.OnClickListener() {
+                      @Override public void onClick(View v) { if (kbd == null) showKeyboard(a); else hideKeyboard(); }
+                  }), new LinearLayout.LayoutParams((int) (40 * d), ViewGroup.LayoutParams.MATCH_PARENT));
 
-                  a.addContentView(root, new FrameLayout.LayoutParams(
+                  dragBtn = makeButton(a, "Drag", 11, new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          dragMode = !dragMode;
+                          v.setBackgroundColor(dragMode ? 0xFF3A7A3A : 0xFF444444);
+                          ((Button) v).setText(dragMode ? "Drag ON" : "Drag");
+                      }
+                  });
+                  dragBtn.setBackgroundColor(dragMode ? 0xFF3A7A3A : 0xFF444444);
+                  dragBtn.setText(dragMode ? "Drag ON" : "Drag");
+                  title.addView(dragBtn, new LinearLayout.LayoutParams((int) (62 * d), ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  title.addView(makeButton(a, "R", 11, new View.OnClickListener() {
+                      @Override public void onClick(View v) { click(2); }
+                  }), new LinearLayout.LayoutParams((int) (34 * d), ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  title.addView(makeButton(a, "-", 14, new View.OnClickListener() {
+                      @Override public void onClick(View v) { scale = Math.max(0.4f, scale - 0.15f); applySize(d); }
+                  }), new LinearLayout.LayoutParams((int) (34 * d), ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  title.addView(makeButton(a, "+", 14, new View.OnClickListener() {
+                      @Override public void onClick(View v) { scale = Math.min(2.2f, scale + 0.15f); applySize(d); }
+                  }), new LinearLayout.LayoutParams((int) (34 * d), ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  title.addView(makeButton(a, "X", 11, new View.OnClickListener() {
+                      @Override public void onClick(View v) { enabled = false; detach(); }
+                  }), new LinearLayout.LayoutParams((int) (34 * d), ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  panel = new LinearLayout(a);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (30 * d)));
+                  panel.addView(screen, new LinearLayout.LayoutParams((int) (480 * scale * d), (int) (300 * scale * d)));
+
+                  a.addContentView(panel, new FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
                   attachedTo = a;
                   Toast.makeText(a, "OS Mod: starting KolibriOS...", Toast.LENGTH_SHORT).show();
               }
 
               private static void detach() {
+                  hideKeyboard();
                   try {
-                      if (root != null && root.getParent() instanceof ViewGroup)
-                          ((ViewGroup) root.getParent()).removeView(root);
+                      if (panel != null && panel.getParent() instanceof ViewGroup)
+                          ((ViewGroup) panel.getParent()).removeView(panel);
                   } catch (Throwable ignored) { }
-                  root = null; screen = null; bmp = null; bw = bh = 0; attachedTo = null;
+                  panel = null; screen = null; dragBtn = null; bmp = null; bw = bh = 0; attachedTo = null;
               }
           }
           EOF_2
@@ -308,6 +519,17 @@ jobs:
               case ',': return BX_KEY_COMMA;
               case '-': return BX_KEY_MINUS;
               case '/': return BX_KEY_SLASH;
+              case ';': return BX_KEY_SEMICOLON;
+              case '\'': return BX_KEY_SINGLE_QUOTE;
+              case '=': return BX_KEY_EQUALS;
+              case '[': return BX_KEY_LEFT_BRACKET;
+              case ']': return BX_KEY_RIGHT_BRACKET;
+              case '\\': return BX_KEY_BACKSLASH;
+              case '`': return BX_KEY_GRAVE;
+              case 1031: return BX_KEY_SHIFT_L;
+              case 1032: return BX_KEY_CTRL_L;
+              case 1033: return BX_KEY_ALT_L;
+              case 1034: return BX_KEY_DELETE;
               case 1001: return BX_KEY_UP;
               case 1002: return BX_KEY_DOWN;
               case 1003: return BX_KEY_LEFT;
@@ -775,31 +997,29 @@ jobs:
             iodev/libiodev.a iodev/display/libdisplay.a iodev/hdimage/libhdimage.a cpu/libcpu.a cpu/cpudb/libcpudb.a \
             memory/libmemory.a gui/libgui.a cpu/fpu/libfpu.a cpu/softfloat3e/libsoftfloat.a -Wl,--end-group -llog -ldl -lm
 
-          # ---- 4. package: BIOS files, KolibriOS image, config ----
+          # ---- 4. package: BIOS files, KolibriOS image, 32 MB FAT16 data disk ----
           VGA="$(find bios/VGABIOS-lgpl -maxdepth 1 -type f \( -name 'VGABIOS-lgpl-latest' -o -name 'VGABIOS-lgpl-latest.bin' \) | head -1)"
           if [ -z "$VGA" ]; then echo "VGA BIOS not found:"; ls -la bios/VGABIOS-lgpl; exit 1; fi
           cp bios/BIOS-bochs-latest "$ROOT/build/pkg/BIOS-bochs-latest"
-          cp "$VGA" "$ROOT/build/pkg/$(basename "$VGA")"
+          cp "$VGA" "$ROOT/build/pkg/VGABIOS"
           IMG="$(ls "$ROOT"/*.img | head -1)"
           cp "$IMG" "$ROOT/build/pkg/kolibri.img"
-          cat > "$ROOT/build/pkg/bochsrc.txt" <<RC
-          romimage: file=BIOS-bochs-latest
-          vgaromimage: file=$(basename "$VGA")
-          megs: 64
-          cpu: count=1, ips=40000000
-          vga: extension=vbe, update_freq=10
-          display_library: nogui
-          boot: floppy
-          floppya: 1_44=kolibri.img, status=inserted, write_protected=1
-          mouse: type=ps2, enabled=1
-          keyboard: type=mf
-          log: /dev/null
-          panic: action=report
-          error: action=report
-          info: action=ignore
-          debug: action=ignore
-          RC
           cd "$ROOT"
+          run apt sudo apt-get install -y dosfstools mtools
+          DISK="$ROOT/build/pkg/disk.img"
+          truncate -s 32M "$DISK"
+          printf 'label: dos\nstart=2048, type=e\n' | sfdisk "$DISK" > "$ROOT/build/logs/sfdisk.log" 2>&1 || { tail -30 "$ROOT/build/logs/sfdisk.log"; exit 1; }
+          echo "ok: sfdisk"
+          run mkfs mkfs.fat -F 16 --offset 2048 -n OSDISK "$DISK"
+          echo "Hello from the OS Mod data disk" > "$ROOT/build/hello.txt"
+          run mcopy_hello mcopy -i "$DISK@@1048576" "$ROOT/build/hello.txt" ::HELLO.TXT
+          for w in "$ROOT"/wallpaper.*; do
+            if [ -f "$w" ]; then
+              ext="${w##*.}"
+              run mcopy_wallpaper mcopy -i "$DISK@@1048576" "$w" "::WALLPAPR.$ext"
+            fi
+          done
+          mdir -i "$DISK@@1048576" :: || true
           cp package/manifest.json build/pkg/manifest.json
           file build/pkg/libOSMod.so
           (cd build/pkg && zip -r ../OSMod.levipack .)
