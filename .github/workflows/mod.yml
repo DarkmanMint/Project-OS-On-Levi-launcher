@@ -20,8 +20,8 @@ jobs:
             "type": "preload-native",
             "name": "OS Mod",
             "author": "DarkmanMint",
-            "description": "KolibriOS inside Minecraft - step 3: keyboard, drag, resize, saved disk",
-            "version": "0.0.4",
+            "description": "KolibriOS inside Minecraft - step 3 test: no data disk",
+            "version": "0.0.5",
             "entry": "libOSMod.so",
             "icon": "",
             "minecraft_versions": []
@@ -62,7 +62,7 @@ jobs:
            */
           public final class Bootstrap {
               private static final String TAG = "OSMod";
-              private static final String VERSION = "0.0.4";
+              private static final String VERSION = "0.0.5";
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
               private static final int[] BUF = new int[1024 * 768];
 
@@ -132,8 +132,9 @@ jobs:
               private static void refreshInfo() {
                   if (handleView != null) handleView.setText(":: OS | " + status);
                   if (logOn && logView != null && dataDir != null) {
-                      logView.setText("status: " + status + "\n-- stderr --\n" + tail(new File(dataDir, "bochs_stderr.txt"), 700)
-                              + "\n-- bochs.log --\n" + tail(new File(dataDir, "bochs.log"), 900));
+                      logView.setText("status: " + status + "\n-- stderr --\n" + tail(new File(dataDir, "bochs_stderr.txt"), 420)
+                              + "\n-- heartbeat --\n" + tail(new File(dataDir, "heartbeat.txt"), 160)
+                              + "\n-- bochs.log (end) --\n" + tail(new File(dataDir, "bochs.log"), 700));
                   }
               }
 
@@ -165,26 +166,9 @@ jobs:
                       try {
                           if (modDir.length() == 0) throw new Exception("mod folder unknown");
                           File kimg = new File(modDir, "kolibri.img");
-                          File dimg = new File(modDir, "disk.img");
                           if (!kimg.exists()) throw new Exception("missing " + kimg);
-                          if (!dimg.exists()) throw new Exception("missing " + dimg);
                           data.mkdirs();
-                          File stamp = new File(data, "stamp");
-                          String have = "";
-                          if (stamp.exists()) {
-                              byte[] sb = new byte[64];
-                              FileInputStream fi = new FileInputStream(stamp);
-                              int n = fi.read(sb);
-                              fi.close();
-                              have = n > 0 ? new String(sb, 0, n, "UTF-8") : "";
-                          }
-                          File floppy = new File(data, "kolibri.img");
-                          File disk = new File(data, "disk.img");
-                          status = "copying floppy...";
-                          if (!have.equals(VERSION) || !floppy.exists()) copyFile(kimg, floppy);
-                          status = "copying data disk...";
-                          if (!disk.exists()) copyFile(dimg, disk);
-                          writeText(stamp, VERSION);
+                          status = "writing config...";
                           String rc = "romimage: file=" + modDir + "/BIOS-bochs-latest\n"
                                   + "vgaromimage: file=" + modDir + "/VGABIOS\n"
                                   + "megs: 64\n"
@@ -192,8 +176,7 @@ jobs:
                                   + "vga: extension=vbe, update_freq=10\n"
                                   + "display_library: nogui\n"
                                   + "boot: floppy\n"
-                                  + "floppya: 1_44=" + floppy.getAbsolutePath() + ", status=inserted\n"
-                                  + "ata0-master: type=disk, path=" + disk.getAbsolutePath() + ", mode=flat, cylinders=65, heads=16, spt=63\n"
+                                  + "floppya: 1_44=" + kimg.getAbsolutePath() + ", status=inserted, write_protected=1\n"
                                   + "mouse: type=ps2, enabled=1\n"
                                   + "keyboard: type=mf\n"
                                   + "log: bochs.log\n"
@@ -511,6 +494,7 @@ jobs:
           #include "param_names.h"
           #include <pthread.h>
           #include <string.h>
+          #include <stdio.h>
 
           #if BX_WITH_NOGUI
           #include "icon_bochs.h"
@@ -659,6 +643,11 @@ jobs:
 
           void bx_nogui_gui_c::handle_events(void)
           {
+            static unsigned hb = 0;
+            if ((++hb & 0xFF) == 1) {
+              FILE *f = fopen("heartbeat.txt", "w");
+              if (f) { fprintf(f, "events=%u text=%d size=%dx%d\n", hb, (int)os_is_text, (int)os_w, (int)os_h); fclose(f); }
+            }
             OsEvent e;
             int n = 0;
             while (n++ < 64 && q_pop(&e)) {
