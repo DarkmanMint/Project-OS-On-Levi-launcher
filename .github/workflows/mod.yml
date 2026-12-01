@@ -20,8 +20,8 @@ jobs:
             "type": "preload-native",
             "name": "OS Mod",
             "author": "DarkmanMint",
-            "description": "KolibriOS inside Minecraft - step 3 test: no data disk",
-            "version": "0.0.6",
+            "description": "KolibriOS inside Minecraft - step 3 test: step-2 config",
+            "version": "0.0.7",
             "entry": "libOSMod.so",
             "icon": "",
             "minecraft_versions": []
@@ -62,7 +62,7 @@ jobs:
            */
           public final class Bootstrap {
               private static final String TAG = "OSMod";
-              private static final String VERSION = "0.0.6";
+              private static final String VERSION = "0.0.7";
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
               private static final int[] BUF = new int[1024 * 768];
 
@@ -178,26 +178,11 @@ jobs:
                           filesInfo = fi.toString();
                           File kimg = new File(modDir, "kolibri.img");
                           if (!kimg.exists()) throw new Exception("missing " + kimg);
+                          if (!new File(modDir, "bochsrc.txt").exists()) throw new Exception("missing bochsrc.txt in " + modDir);
                           data.mkdirs();
-                          status = "writing config...";
-                          String rc = "romimage: file=" + modDir + "/BIOS-bochs-latest\n"
-                                  + "vgaromimage: file=" + modDir + "/VGABIOS\n"
-                                  + "megs: 64\n"
-                                  + "cpu: count=1, ips=40000000\n"
-                                  + "vga: extension=vbe, update_freq=10\n"
-                                  + "display_library: nogui\n"
-                                  + "boot: floppy\n"
-                                  + "floppya: 1_44=" + kimg.getAbsolutePath() + ", status=inserted, write_protected=1\n"
-                                  + "mouse: type=ps2, enabled=1\n"
-                                  + "keyboard: type=mf\n"
-                                  + "log: bochs.log\n"
-                                  + "panic: action=report\n"
-                                  + "error: action=report\n"
-                                  + "info: action=report\n"
-                                  + "debug: action=ignore\n";
-                          writeText(new File(data, "bochsrc.txt"), rc);
+                          try { android.system.Os.setenv("OSMOD_DATA", data.getAbsolutePath(), true); } catch (Throwable t) { Log.e(TAG, "setenv failed", t); }
                           status = "starting Bochs...";
-                          nativeStart(data.getAbsolutePath());
+                          nativeStart(modDir);
                           status = "Bochs started";
                       } catch (Throwable t) {
                           Log.e(TAG, "startEmulator failed", t);
@@ -506,6 +491,7 @@ jobs:
           #include <pthread.h>
           #include <string.h>
           #include <stdio.h>
+          #include <stdlib.h>
 
           #if BX_WITH_NOGUI
           #include "icon_bochs.h"
@@ -656,7 +642,10 @@ jobs:
           {
             static unsigned hb = 0;
             if ((++hb & 0xFF) == 1) {
-              FILE *f = fopen("heartbeat.txt", "w");
+              const char *hbdir = getenv("OSMOD_DATA");
+              char hbpath[600];
+              snprintf(hbpath, sizeof hbpath, "%s/heartbeat.txt", hbdir ? hbdir : ".");
+              FILE *f = hbdir ? fopen(hbpath, "w") : NULL;
               if (f) {
                 unsigned nz = 0, pz = 0, lim = (unsigned)os_w * (unsigned)os_h;
                 if (lim > (unsigned)(OS_MAXW * OS_MAXH)) lim = OS_MAXW * OS_MAXH;
@@ -844,12 +833,8 @@ jobs:
               (void)arg;
               if (chdir(g_dir) != 0) LOGE("chdir(%s) failed", g_dir);
               char *argv[] = { "bochs", "-q", "-f", "bochsrc.txt", NULL };
-              FILE *errf = freopen("bochs_stderr.txt", "w", stderr);
-              if (errf) setvbuf(stderr, NULL, _IONBF, 0);
-              fprintf(stderr, "[osmod] starting Bochs in %s\n", g_dir);
               LOGI("starting Bochs in %s", g_dir);
               int rc = main(4, argv);
-              fprintf(stderr, "[osmod] Bochs main() returned %d\n", rc);
               LOGI("Bochs exited, rc=%d", rc);
               return NULL;
           }
@@ -1063,8 +1048,7 @@ jobs:
           git checkout -q FETCH_HEAD
           cd bochs
           cp "$ROOT/native/osgui.cc" gui/nogui.cc
-          HARD="-O2 -fPIC -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero"
-          export CXXFLAGS="$HARD" CFLAGS="$HARD"
+          export CXXFLAGS="-O2 -fPIC" CFLAGS="-O2 -fPIC"
           run configure ./configure --host=aarch64-linux-android --with-nogui --enable-cpu-level=6 --enable-fpu --enable-pci --disable-docbook --disable-show-ips
           run make_bochs make -j4 bochs
           echo "--- built objects:"; ls -la *.o iodev/*.a iodev/display/*.a gui/*.a | head -30
@@ -1101,6 +1085,23 @@ jobs:
           done
           mdir -i "$DISK@@1048576" :: || true
           gzip -9 -c "$DISK" > build/pkg/disk.img.gz   # small file: the big raw image may break the mod loader
+          cat > build/pkg/bochsrc.txt <<'RC'
+          romimage: file=BIOS-bochs-latest
+          vgaromimage: file=VGABIOS
+          megs: 64
+          cpu: count=1, ips=40000000
+          vga: extension=vbe, update_freq=10
+          display_library: nogui
+          boot: floppy
+          floppya: 1_44=kolibri.img, status=inserted, write_protected=1
+          mouse: type=ps2, enabled=1
+          keyboard: type=mf
+          log: /dev/null
+          panic: action=report
+          error: action=report
+          info: action=ignore
+          debug: action=ignore
+          RC
           cp package/manifest.json build/pkg/manifest.json
           file build/pkg/libOSMod.so
           (cd build/pkg && zip -r ../OSMod.levipack .)
