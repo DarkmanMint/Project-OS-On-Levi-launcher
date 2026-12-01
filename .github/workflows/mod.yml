@@ -21,7 +21,7 @@ jobs:
             "name": "OS Mod",
             "author": "DarkmanMint",
             "description": "KolibriOS inside Minecraft - step 3 test: no data disk",
-            "version": "0.0.5",
+            "version": "0.0.6",
             "entry": "libOSMod.so",
             "icon": "",
             "minecraft_versions": []
@@ -62,7 +62,7 @@ jobs:
            */
           public final class Bootstrap {
               private static final String TAG = "OSMod";
-              private static final String VERSION = "0.0.5";
+              private static final String VERSION = "0.0.6";
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
               private static final int[] BUF = new int[1024 * 768];
 
@@ -77,6 +77,8 @@ jobs:
               private static TextView logView, handleView;
               private static volatile String status = "waiting for Minecraft...";
               private static File dataDir;
+              private static volatile String filesInfo = "";
+              private static volatile String modFiles = "";
               private static boolean logOn;
               private static int tickCount;
               private static Bitmap bmp;
@@ -132,9 +134,10 @@ jobs:
               private static void refreshInfo() {
                   if (handleView != null) handleView.setText(":: OS | " + status);
                   if (logOn && logView != null && dataDir != null) {
-                      logView.setText("status: " + status + "\n-- stderr --\n" + tail(new File(dataDir, "bochs_stderr.txt"), 420)
-                              + "\n-- heartbeat --\n" + tail(new File(dataDir, "heartbeat.txt"), 160)
-                              + "\n-- bochs.log (end) --\n" + tail(new File(dataDir, "bochs.log"), 700));
+                      logView.setText("status: " + status + "\n-- mod files (name=bytes) --\n" + modFiles
+                              + "\n-- heartbeat --\n" + tail(new File(dataDir, "heartbeat.txt"), 200)
+                              + "\n-- files --\n" + filesInfo
+                              + "\n-- bochs.log (end) --\n" + tail(new File(dataDir, "bochs.log"), 380));
                   }
               }
 
@@ -165,6 +168,14 @@ jobs:
                   new Thread(new Runnable() { @Override public void run() {
                       try {
                           if (modDir.length() == 0) throw new Exception("mod folder unknown");
+                          StringBuilder sbf = new StringBuilder();
+                          File[] lf = new File(modDir).listFiles();
+                          if (lf != null) for (File f : lf) sbf.append(f.getName()).append('=').append(f.length()).append("  ");
+                          modFiles = sbf.toString();
+                          StringBuilder fi = new StringBuilder();
+                          String[] names = { "BIOS-bochs-latest", "VGABIOS", "kolibri.img", "disk.img.gz" };
+                          for (String nm : names) fi.append(nm).append('=').append(new File(modDir, nm).length()).append(' ');
+                          filesInfo = fi.toString();
                           File kimg = new File(modDir, "kolibri.img");
                           if (!kimg.exists()) throw new Exception("missing " + kimg);
                           data.mkdirs();
@@ -646,7 +657,15 @@ jobs:
             static unsigned hb = 0;
             if ((++hb & 0xFF) == 1) {
               FILE *f = fopen("heartbeat.txt", "w");
-              if (f) { fprintf(f, "events=%u text=%d size=%dx%d\n", hb, (int)os_is_text, (int)os_w, (int)os_h); fclose(f); }
+              if (f) {
+                unsigned nz = 0, pz = 0, lim = (unsigned)os_w * (unsigned)os_h;
+                if (lim > (unsigned)(OS_MAXW * OS_MAXH)) lim = OS_MAXW * OS_MAXH;
+                if (os_is_text) { for (unsigned i = 0; i < lim; i += 7) if (os_text[i]) nz++; }
+                else { for (unsigned i = 0; i < lim; i += 7) if (os_fb[i]) nz++; }
+                for (int i = 0; i < 256; i++) if (os_pal[i]) pz++;
+                fprintf(f, "events=%u text=%d size=%dx%d nonblank=%u pal_set=%u pal7=%06x\n", hb, (int)os_is_text, (int)os_w, (int)os_h, nz, pz, (unsigned)os_pal[7]);
+                fclose(f);
+              }
             }
             OsEvent e;
             int n = 0;
@@ -1044,7 +1063,8 @@ jobs:
           git checkout -q FETCH_HEAD
           cd bochs
           cp "$ROOT/native/osgui.cc" gui/nogui.cc
-          export CXXFLAGS="-O2 -fPIC" CFLAGS="-O2 -fPIC"
+          HARD="-O2 -fPIC -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero"
+          export CXXFLAGS="$HARD" CFLAGS="$HARD"
           run configure ./configure --host=aarch64-linux-android --with-nogui --enable-cpu-level=6 --enable-fpu --enable-pci --disable-docbook --disable-show-ips
           run make_bochs make -j4 bochs
           echo "--- built objects:"; ls -la *.o iodev/*.a iodev/display/*.a gui/*.a | head -30
@@ -1066,7 +1086,7 @@ jobs:
           cp "$IMG" "$ROOT/build/pkg/kolibri.img"
           cd "$ROOT"
           run apt sudo apt-get install -y dosfstools mtools
-          DISK="$ROOT/build/pkg/disk.img"
+          DISK="$ROOT/build/disk.img"
           truncate -s 33546240 "$DISK"   # = 65 cylinders x 16 heads x 63 sectors x 512 bytes
           printf 'label: dos\nstart=2048, type=e\n' | sfdisk "$DISK" > "$ROOT/build/logs/sfdisk.log" 2>&1 || { tail -30 "$ROOT/build/logs/sfdisk.log"; exit 1; }
           echo "ok: sfdisk"
@@ -1080,6 +1100,7 @@ jobs:
             fi
           done
           mdir -i "$DISK@@1048576" :: || true
+          gzip -9 -c "$DISK" > build/pkg/disk.img.gz   # small file: the big raw image may break the mod loader
           cp package/manifest.json build/pkg/manifest.json
           file build/pkg/libOSMod.so
           (cd build/pkg && zip -r ../OSMod.levipack .)
