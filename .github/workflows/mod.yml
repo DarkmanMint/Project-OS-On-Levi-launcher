@@ -20,8 +20,8 @@ jobs:
             "type": "preload-native",
             "name": "OS Mod",
             "author": "DarkmanMint",
-            "description": "KolibriOS inside Minecraft - step 3: data disk",
-            "version": "0.0.9",
+            "description": "KolibriOS inside Minecraft - step 3: disk kept outside the mod folder",
+            "version": "0.0.10",
             "entry": "libOSMod.so",
             "icon": "",
             "minecraft_versions": []
@@ -62,7 +62,7 @@ jobs:
            */
           public final class Bootstrap {
               private static final String TAG = "OSMod";
-              private static final String VERSION = "0.0.9";
+              private static final String VERSION = "0.0.10";
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
               private static final int[] BUF = new int[1024 * 768];
 
@@ -92,7 +92,7 @@ jobs:
               private static long downT;
               private static boolean moved;
 
-              private static native void nativeStart(String dir);
+              private static native void nativeStart(String dir, String rcPath);
               private static native int nativeFrame(int[] out);
               private static native void nativeMouse(int dx, int dy, int buttons);
               private static native void nativeKey(int code, boolean down);
@@ -157,6 +157,17 @@ jobs:
                   } finally { in.close(); }
               }
 
+              private static String readText(File f) throws Exception {
+                  InputStream in = new FileInputStream(f);
+                  try {
+                      java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                      byte[] b = new byte[4096];
+                      int n;
+                      while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+                      return new String(bo.toByteArray(), "UTF-8");
+                  } finally { in.close(); }
+              }
+
               private static void writeText(File f, String text) throws Exception {
                   OutputStream out = new FileOutputStream(f);
                   try { out.write(text.getBytes("UTF-8")); } finally { out.close(); }
@@ -184,11 +195,17 @@ jobs:
                           data.mkdirs();
                           try { android.system.Os.setenv("OSMOD_DATA", data.getAbsolutePath(), true); } catch (Throwable t) { Log.e(TAG, "setenv failed", t); }
                           File gz = new File(modDir, "disk.img.gz");
-                          File disk = new File(modDir, "disk.img");
+                          // never write into the mod folder: clean up leftovers of older versions
+                          new File(modDir, "disk.img").delete();
+                          new File(modDir, "disk.img.tmp").delete();
+                          new File(modDir, "disk.img.lock").delete();
+                          File disk = new File(data, "disk.img");
+                          new File(data, "disk.img.lock").delete();
+                          boolean haveDisk = false;
                           try {
                               if (gz.exists() && disk.length() != 33546240L) {
                                   status = "unpacking data disk (first run)...";
-                                  File tmp = new File(modDir, "disk.img.tmp");
+                                  File tmp = new File(data, "disk.img.tmp");
                                   InputStream gin = new java.util.zip.GZIPInputStream(new FileInputStream(gz), 65536);
                                   try {
                                       OutputStream gout = new FileOutputStream(tmp);
@@ -200,15 +217,23 @@ jobs:
                                   } finally { gin.close(); }
                                   if (!tmp.renameTo(disk)) throw new Exception("cannot create " + disk);
                               }
+                              haveDisk = disk.length() == 33546240L;
                           } catch (Throwable t) {
                               Log.e(TAG, "disk unpack failed", t);
-                              new File(modDir, "disk.img.tmp").delete();
+                              new File(data, "disk.img.tmp").delete();
                               if (disk.length() != 33546240L) disk.delete();
                               status = "disk unpack failed: " + t;
                           }
-                          filesInfo = filesInfo + " disk.img=" + disk.length();
+                          filesInfo = filesInfo + " disk(data)=" + disk.length();
+                          // config = the packaged one (relative paths, known to boot) + the disk line with an absolute path
+                          StringBuilder rcs = new StringBuilder(readText(new File(modDir, "bochsrc.txt")));
+                          if (rcs.length() > 0 && rcs.charAt(rcs.length() - 1) != '\n') rcs.append('\n');
+                          if (haveDisk) rcs.append("ata0-master: type=disk, path=").append(disk.getAbsolutePath())
+                                  .append(", mode=flat, cylinders=65, heads=16, spt=63\n");
+                          File rcFile = new File(data, "bochsrc_run.txt");
+                          writeText(rcFile, rcs.toString());
                           status = "starting Bochs...";
-                          nativeStart(modDir);
+                          nativeStart(modDir, rcFile.getAbsolutePath());
                           status = "Bochs started";
                       } catch (Throwable t) {
                           Log.e(TAG, "startEmulator failed", t);
@@ -898,6 +923,7 @@ jobs:
           static jmethodID m_onLoad, m_onEnable, m_onDisable, m_onUnload;
           static int g_marker;
           static char g_dir[1024];
+          static char g_rc[1024];
           static int g_started;
 
           /* ---------- Bochs thread ---------- */
@@ -905,9 +931,8 @@ jobs:
           {
               (void)arg;
               if (chdir(g_dir) != 0) LOGE("chdir(%s) failed", g_dir);
-              const char *rcname = (access("disk.img", R_OK) == 0) ? "bochsrc_disk.txt" : "bochsrc.txt";
-              char *argv[] = { "bochs", "-q", "-f", (char *)rcname, NULL };
-              LOGI("using config %s", rcname);
+              char *argv[] = { "bochs", "-q", "-f", g_rc, NULL };
+              LOGI("using config %s", g_rc);
               LOGI("starting Bochs in %s", g_dir);
               int rc = main(4, argv);
               LOGI("Bochs exited, rc=%d", rc);
@@ -915,13 +940,15 @@ jobs:
           }
 
           /* ---------- JNI natives called from Bootstrap.java ---------- */
-          static void JNICALL jn_start(JNIEnv *env, jclass c, jstring dir)
+          static void JNICALL jn_start(JNIEnv *env, jclass c, jstring dir, jstring rc)
           {
               (void)c;
               if (g_started) return;
               g_started = 1;
               const char *s = (*env)->GetStringUTFChars(env, dir, NULL);
               if (s) { strncpy(g_dir, s, sizeof g_dir - 1); (*env)->ReleaseStringUTFChars(env, dir, s); }
+              const char *r = (*env)->GetStringUTFChars(env, rc, NULL);
+              if (r) { strncpy(g_rc, r, sizeof g_rc - 1); (*env)->ReleaseStringUTFChars(env, rc, r); }
               pthread_attr_t attr;
               pthread_attr_init(&attr);
               pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
@@ -1020,7 +1047,7 @@ jobs:
               g_boot = (jclass)(*env)->NewGlobalRef(env, boot);
 
               JNINativeMethod natives[] = {
-                  { "nativeStart", "(Ljava/lang/String;)V", (void *)jn_start },
+                  { "nativeStart", "(Ljava/lang/String;Ljava/lang/String;)V", (void *)jn_start },
                   { "nativeFrame", "([I)I", (void *)jn_frame },
                   { "nativeMouse", "(III)V", (void *)jn_mouse },
                   { "nativeKey", "(IZ)V", (void *)jn_key },
@@ -1177,8 +1204,6 @@ jobs:
           info: action=ignore
           debug: action=ignore
           RC
-          cp build/pkg/bochsrc.txt build/pkg/bochsrc_disk.txt
-          echo "ata0-master: type=disk, path=disk.img, mode=flat, cylinders=65, heads=16, spt=63" >> build/pkg/bochsrc_disk.txt
           cp package/manifest.json build/pkg/manifest.json
           file build/pkg/libOSMod.so
           (cd build/pkg && zip -r ../OSMod.levipack .)
