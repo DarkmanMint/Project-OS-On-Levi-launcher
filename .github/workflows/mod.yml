@@ -21,7 +21,7 @@ jobs:
             "name": "OS Mod",
             "author": "DarkmanMint",
             "description": "KolibriOS inside Minecraft - step 3: keyboard, drag, resize, saved disk",
-            "version": "0.0.3",
+            "version": "0.0.4",
             "entry": "libOSMod.so",
             "icon": "",
             "minecraft_versions": []
@@ -36,6 +36,7 @@ jobs:
           import android.graphics.Color;
           import android.os.Handler;
           import android.os.Looper;
+          import android.text.TextUtils;
           import android.util.Log;
           import android.view.Gravity;
           import android.view.MotionEvent;
@@ -52,6 +53,7 @@ jobs:
           import java.io.FileOutputStream;
           import java.io.InputStream;
           import java.io.OutputStream;
+          import java.io.RandomAccessFile;
           import org.levimc.launcher.core.minecraft.MinecraftActivityState;
 
           /**
@@ -60,7 +62,7 @@ jobs:
            */
           public final class Bootstrap {
               private static final String TAG = "OSMod";
-              private static final String VERSION = "0.0.3";
+              private static final String VERSION = "0.0.4";
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
               private static final int[] BUF = new int[1024 * 768];
 
@@ -71,6 +73,12 @@ jobs:
               private static LinearLayout kbd;
               private static ImageView screen;
               private static Button dragBtn;
+              private static FrameLayout box;
+              private static TextView logView, handleView;
+              private static volatile String status = "waiting for Minecraft...";
+              private static File dataDir;
+              private static boolean logOn;
+              private static int tickCount;
               private static Bitmap bmp;
               private static int bw, bh;
               private static float scale = 1.0f;
@@ -106,6 +114,29 @@ jobs:
 
               public static void onUnload() { onDisable(); }
 
+              private static String tail(File f, int maxBytes) {
+                  try {
+                      if (f == null || !f.exists()) return "(no " + (f == null ? "file" : f.getName()) + ")";
+                      RandomAccessFile r = new RandomAccessFile(f, "r");
+                      try {
+                          long len = r.length();
+                          int n = (int) Math.min(len, (long) maxBytes);
+                          byte[] b = new byte[n];
+                          r.seek(len - n);
+                          r.readFully(b);
+                          return new String(b, "UTF-8");
+                      } finally { r.close(); }
+                  } catch (Throwable t) { return "(cannot read: " + t + ")"; }
+              }
+
+              private static void refreshInfo() {
+                  if (handleView != null) handleView.setText(":: OS | " + status);
+                  if (logOn && logView != null && dataDir != null) {
+                      logView.setText("status: " + status + "\n-- stderr --\n" + tail(new File(dataDir, "bochs_stderr.txt"), 700)
+                              + "\n-- bochs.log --\n" + tail(new File(dataDir, "bochs.log"), 900));
+                  }
+              }
+
               // ------------------------------------------------------------------ emulator start
 
               private static void copyFile(File from, File to) throws Exception {
@@ -128,8 +159,15 @@ jobs:
               private static void startEmulator(final Activity a) {
                   final String modDir = dir;
                   final File data = new File(a.getFilesDir(), "osmod");
+                  dataDir = data;
+                  status = "preparing files...";
                   new Thread(new Runnable() { @Override public void run() {
                       try {
+                          if (modDir.length() == 0) throw new Exception("mod folder unknown");
+                          File kimg = new File(modDir, "kolibri.img");
+                          File dimg = new File(modDir, "disk.img");
+                          if (!kimg.exists()) throw new Exception("missing " + kimg);
+                          if (!dimg.exists()) throw new Exception("missing " + dimg);
                           data.mkdirs();
                           File stamp = new File(data, "stamp");
                           String have = "";
@@ -142,8 +180,10 @@ jobs:
                           }
                           File floppy = new File(data, "kolibri.img");
                           File disk = new File(data, "disk.img");
-                          if (!have.equals(VERSION) || !floppy.exists()) copyFile(new File(modDir, "kolibri.img"), floppy);
-                          if (!disk.exists()) copyFile(new File(modDir, "disk.img"), disk);
+                          status = "copying floppy...";
+                          if (!have.equals(VERSION) || !floppy.exists()) copyFile(kimg, floppy);
+                          status = "copying data disk...";
+                          if (!disk.exists()) copyFile(dimg, disk);
                           writeText(stamp, VERSION);
                           String rc = "romimage: file=" + modDir + "/BIOS-bochs-latest\n"
                                   + "vgaromimage: file=" + modDir + "/VGABIOS\n"
@@ -153,18 +193,22 @@ jobs:
                                   + "display_library: nogui\n"
                                   + "boot: floppy\n"
                                   + "floppya: 1_44=" + floppy.getAbsolutePath() + ", status=inserted\n"
-                                  + "ata0-master: type=disk, path=" + disk.getAbsolutePath() + ", mode=flat\n"
+                                  + "ata0-master: type=disk, path=" + disk.getAbsolutePath() + ", mode=flat, cylinders=65, heads=16, spt=63\n"
                                   + "mouse: type=ps2, enabled=1\n"
                                   + "keyboard: type=mf\n"
-                                  + "log: /dev/null\n"
+                                  + "log: bochs.log\n"
                                   + "panic: action=report\n"
                                   + "error: action=report\n"
-                                  + "info: action=ignore\n"
+                                  + "info: action=report\n"
                                   + "debug: action=ignore\n";
                           writeText(new File(data, "bochsrc.txt"), rc);
+                          status = "starting Bochs...";
                           nativeStart(data.getAbsolutePath());
+                          status = "Bochs started";
                       } catch (Throwable t) {
                           Log.e(TAG, "startEmulator failed", t);
+                          status = "ERROR: " + t;
+                          logOn = true;
                       }
                   }}, "osmod-prepare").start();
               }
@@ -184,6 +228,7 @@ jobs:
                   if (!started) { started = true; startEmulator(a); }
                   if (a != attachedTo) attach(a);
                   if (screen == null) return;
+                  if (++tickCount % 25 == 0) refreshInfo();
                   int r = nativeFrame(BUF);
                   if (r == 0) return;
                   int w = r >>> 16, h = r & 0xFFFF;
@@ -295,11 +340,11 @@ jobs:
               // ------------------------------------------------------------------ main window
 
               private static void applySize(float d) {
-                  if (screen == null) return;
-                  ViewGroup.LayoutParams lp = screen.getLayoutParams();
+                  if (box == null) return;
+                  ViewGroup.LayoutParams lp = box.getLayoutParams();
                   lp.width = (int) (480 * scale * d);
                   lp.height = (int) (300 * scale * d);
-                  screen.setLayoutParams(lp);
+                  box.setLayoutParams(lp);
               }
 
               private static void attach(final Activity a) {
@@ -344,12 +389,14 @@ jobs:
                   title.setBackgroundColor(0xFF303030);
 
                   TextView handle = new TextView(a);
-                  handle.setText(":: OS Mod (hold here to move)");
+                  handle.setText(":: OS | " + status);
                   handle.setTextColor(Color.WHITE);
                   handle.setTextSize(11);
                   handle.setGravity(Gravity.CENTER_VERTICAL);
                   handle.setPadding((int) (6 * d), 0, 0, 0);
                   handle.setSingleLine(true);
+                  handle.setEllipsize(TextUtils.TruncateAt.END);
+                  handleView = handle;
                   handle.setOnTouchListener(new View.OnTouchListener() {
                       private float sx, sy, tx, ty;
                       @Override public boolean onTouch(View v, MotionEvent e) {
@@ -374,6 +421,14 @@ jobs:
                       @Override public void onClick(View v) { if (kbd == null) showKeyboard(a); else hideKeyboard(); }
                   }), new LinearLayout.LayoutParams((int) (40 * d), ViewGroup.LayoutParams.MATCH_PARENT));
 
+                  title.addView(makeButton(a, "Log", 11, new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          logOn = !logOn;
+                          if (logView != null) logView.setVisibility(logOn ? View.VISIBLE : View.GONE);
+                          refreshInfo();
+                      }
+                  }), new LinearLayout.LayoutParams((int) (40 * d), ViewGroup.LayoutParams.MATCH_PARENT));
+
                   dragBtn = makeButton(a, "Drag", 11, new View.OnClickListener() {
                       @Override public void onClick(View v) {
                           dragMode = !dragMode;
@@ -390,7 +445,7 @@ jobs:
                   }), new LinearLayout.LayoutParams((int) (34 * d), ViewGroup.LayoutParams.MATCH_PARENT));
 
                   title.addView(makeButton(a, "-", 14, new View.OnClickListener() {
-                      @Override public void onClick(View v) { scale = Math.max(0.4f, scale - 0.15f); applySize(d); }
+                      @Override public void onClick(View v) { scale = Math.max(0.6f, scale - 0.15f); applySize(d); }
                   }), new LinearLayout.LayoutParams((int) (34 * d), ViewGroup.LayoutParams.MATCH_PARENT));
 
                   title.addView(makeButton(a, "+", 14, new View.OnClickListener() {
@@ -404,7 +459,17 @@ jobs:
                   panel = new LinearLayout(a);
                   panel.setOrientation(LinearLayout.VERTICAL);
                   panel.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (30 * d)));
-                  panel.addView(screen, new LinearLayout.LayoutParams((int) (480 * scale * d), (int) (300 * scale * d)));
+                  box = new FrameLayout(a);
+                  box.addView(screen, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  logView = new TextView(a);
+                  logView.setTextSize(9);
+                  logView.setTextColor(0xFF9DFF9D);
+                  logView.setBackgroundColor(0xCC000000);
+                  logView.setVisibility(logOn ? View.VISIBLE : View.GONE);
+                  box.addView(logView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+                  panel.addView(box, new LinearLayout.LayoutParams((int) (480 * scale * d), (int) (300 * scale * d)));
+                  refreshInfo();
 
                   a.addContentView(panel, new FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
@@ -418,7 +483,8 @@ jobs:
                       if (panel != null && panel.getParent() instanceof ViewGroup)
                           ((ViewGroup) panel.getParent()).removeView(panel);
                   } catch (Throwable ignored) { }
-                  panel = null; screen = null; dragBtn = null; bmp = null; bw = bh = 0; attachedTo = null;
+                  panel = null; box = null; logView = null; handleView = null; screen = null; dragBtn = null;
+                  bmp = null; bw = bh = 0; attachedTo = null;
               }
           }
           EOF_2
@@ -738,6 +804,7 @@ jobs:
           #include <stdlib.h>
           #include <string.h>
           #include <unistd.h>
+          #include <stdio.h>
           #include <pthread.h>
           #include <dlfcn.h>
           #include <android/log.h>
@@ -769,8 +836,12 @@ jobs:
               (void)arg;
               if (chdir(g_dir) != 0) LOGE("chdir(%s) failed", g_dir);
               char *argv[] = { "bochs", "-q", "-f", "bochsrc.txt", NULL };
+              FILE *errf = freopen("bochs_stderr.txt", "w", stderr);
+              if (errf) setvbuf(stderr, NULL, _IONBF, 0);
+              fprintf(stderr, "[osmod] starting Bochs in %s\n", g_dir);
               LOGI("starting Bochs in %s", g_dir);
               int rc = main(4, argv);
+              fprintf(stderr, "[osmod] Bochs main() returned %d\n", rc);
               LOGI("Bochs exited, rc=%d", rc);
               return NULL;
           }
@@ -1007,7 +1078,7 @@ jobs:
           cd "$ROOT"
           run apt sudo apt-get install -y dosfstools mtools
           DISK="$ROOT/build/pkg/disk.img"
-          truncate -s 32M "$DISK"
+          truncate -s 33546240 "$DISK"   # = 65 cylinders x 16 heads x 63 sectors x 512 bytes
           printf 'label: dos\nstart=2048, type=e\n' | sfdisk "$DISK" > "$ROOT/build/logs/sfdisk.log" 2>&1 || { tail -30 "$ROOT/build/logs/sfdisk.log"; exit 1; }
           echo "ok: sfdisk"
           run mkfs mkfs.fat -F 16 --offset 2048 -n OSDISK "$DISK"
