@@ -20,8 +20,8 @@ jobs:
             "type": "preload-native",
             "name": "OS Mod",
             "author": "DarkmanMint",
-            "description": "KolibriOS inside Minecraft - step 3 test: step-2 config",
-            "version": "0.0.7",
+            "description": "KolibriOS inside Minecraft - step 3: data disk",
+            "version": "0.0.9",
             "entry": "libOSMod.so",
             "icon": "",
             "minecraft_versions": []
@@ -62,7 +62,7 @@ jobs:
            */
           public final class Bootstrap {
               private static final String TAG = "OSMod";
-              private static final String VERSION = "0.0.7";
+              private static final String VERSION = "0.0.9";
               private static final Handler MAIN = new Handler(Looper.getMainLooper());
               private static final int[] BUF = new int[1024 * 768];
 
@@ -73,6 +73,8 @@ jobs:
               private static LinearLayout kbd;
               private static ImageView screen;
               private static Button dragBtn;
+              private static Button toggleBtn;
+              private static boolean panelVisible = true;
               private static FrameLayout box;
               private static TextView logView, handleView;
               private static volatile String status = "waiting for Minecraft...";
@@ -181,6 +183,30 @@ jobs:
                           if (!new File(modDir, "bochsrc.txt").exists()) throw new Exception("missing bochsrc.txt in " + modDir);
                           data.mkdirs();
                           try { android.system.Os.setenv("OSMOD_DATA", data.getAbsolutePath(), true); } catch (Throwable t) { Log.e(TAG, "setenv failed", t); }
+                          File gz = new File(modDir, "disk.img.gz");
+                          File disk = new File(modDir, "disk.img");
+                          try {
+                              if (gz.exists() && disk.length() != 33546240L) {
+                                  status = "unpacking data disk (first run)...";
+                                  File tmp = new File(modDir, "disk.img.tmp");
+                                  InputStream gin = new java.util.zip.GZIPInputStream(new FileInputStream(gz), 65536);
+                                  try {
+                                      OutputStream gout = new FileOutputStream(tmp);
+                                      try {
+                                          byte[] gb = new byte[65536];
+                                          int gn;
+                                          while ((gn = gin.read(gb)) > 0) gout.write(gb, 0, gn);
+                                      } finally { gout.close(); }
+                                  } finally { gin.close(); }
+                                  if (!tmp.renameTo(disk)) throw new Exception("cannot create " + disk);
+                              }
+                          } catch (Throwable t) {
+                              Log.e(TAG, "disk unpack failed", t);
+                              new File(modDir, "disk.img.tmp").delete();
+                              if (disk.length() != 33546240L) disk.delete();
+                              status = "disk unpack failed: " + t;
+                          }
+                          filesInfo = filesInfo + " disk.img=" + disk.length();
                           status = "starting Bochs...";
                           nativeStart(modDir);
                           status = "Bochs started";
@@ -206,7 +232,7 @@ jobs:
                   if (a == null || a.isFinishing() || a.isDestroyed()) { detach(); return; }
                   if (!started) { started = true; startEmulator(a); }
                   if (a != attachedTo) attach(a);
-                  if (screen == null) return;
+                  if (screen == null || !panelVisible) return;
                   if (++tickCount % 25 == 0) refreshInfo();
                   int r = nativeFrame(BUF);
                   if (r == 0) return;
@@ -432,7 +458,7 @@ jobs:
                   }), new LinearLayout.LayoutParams((int) (34 * d), ViewGroup.LayoutParams.MATCH_PARENT));
 
                   title.addView(makeButton(a, "X", 11, new View.OnClickListener() {
-                      @Override public void onClick(View v) { enabled = false; detach(); }
+                      @Override public void onClick(View v) { setPanelVisible(false); }
                   }), new LinearLayout.LayoutParams((int) (34 * d), ViewGroup.LayoutParams.MATCH_PARENT));
 
                   panel = new LinearLayout(a);
@@ -452,8 +478,50 @@ jobs:
 
                   a.addContentView(panel, new FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+                  panel.setVisibility(panelVisible ? View.VISIBLE : View.GONE);
+                  addToggleButton(a, d);
                   attachedTo = a;
                   Toast.makeText(a, "OS Mod: starting KolibriOS...", Toast.LENGTH_SHORT).show();
+              }
+
+              private static void setPanelVisible(boolean v) {
+                  panelVisible = v;
+                  if (panel != null) panel.setVisibility(v ? View.VISIBLE : View.GONE);
+                  if (!v) hideKeyboard();
+                  if (toggleBtn != null) toggleBtn.setText(v ? "OS: hide" : "OS: show");
+              }
+
+              private static void addToggleButton(final Activity a, final float d) {
+                  toggleBtn = makeButton(a, panelVisible ? "OS: hide" : "OS: show", 11, null);
+                  toggleBtn.setBackgroundColor(0xCC202020);
+                  toggleBtn.setOnTouchListener(new View.OnTouchListener() {
+                      private float sx, sy, tx, ty;
+                      private boolean dragged;
+                      @Override public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  sx = e.getRawX(); sy = e.getRawY();
+                                  tx = v.getTranslationX(); ty = v.getTranslationY();
+                                  dragged = false;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE: {
+                                  float dx = e.getRawX() - sx, dy = e.getRawY() - sy;
+                                  if (Math.abs(dx) > 10 * d || Math.abs(dy) > 10 * d) dragged = true;
+                                  if (dragged) { v.setTranslationX(tx + dx); v.setTranslationY(ty + dy); }
+                                  return true;
+                              }
+                              case MotionEvent.ACTION_UP:
+                                  if (!dragged) setPanelVisible(!panelVisible);
+                                  return true;
+                              default:
+                                  return true;
+                          }
+                      }
+                  });
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams((int) (76 * d), (int) (32 * d), Gravity.TOP | Gravity.START);
+                  lp.leftMargin = (int) (10 * d);
+                  lp.topMargin = (int) (10 * d);
+                  a.addContentView(toggleBtn, lp);
               }
 
               private static void detach() {
@@ -462,6 +530,11 @@ jobs:
                       if (panel != null && panel.getParent() instanceof ViewGroup)
                           ((ViewGroup) panel.getParent()).removeView(panel);
                   } catch (Throwable ignored) { }
+                  try {
+                      if (toggleBtn != null && toggleBtn.getParent() instanceof ViewGroup)
+                          ((ViewGroup) toggleBtn.getParent()).removeView(toggleBtn);
+                  } catch (Throwable ignored) { }
+                  toggleBtn = null;
                   panel = null; box = null; logView = null; handleView = null; screen = null; dragBtn = null;
                   bmp = null; bw = bh = 0; attachedTo = null;
               }
@@ -832,7 +905,9 @@ jobs:
           {
               (void)arg;
               if (chdir(g_dir) != 0) LOGE("chdir(%s) failed", g_dir);
-              char *argv[] = { "bochs", "-q", "-f", "bochsrc.txt", NULL };
+              const char *rcname = (access("disk.img", R_OK) == 0) ? "bochsrc_disk.txt" : "bochsrc.txt";
+              char *argv[] = { "bochs", "-q", "-f", (char *)rcname, NULL };
+              LOGI("using config %s", rcname);
               LOGI("starting Bochs in %s", g_dir);
               int rc = main(4, argv);
               LOGI("Bochs exited, rc=%d", rc);
@@ -1102,6 +1177,8 @@ jobs:
           info: action=ignore
           debug: action=ignore
           RC
+          cp build/pkg/bochsrc.txt build/pkg/bochsrc_disk.txt
+          echo "ata0-master: type=disk, path=disk.img, mode=flat, cylinders=65, heads=16, spt=63" >> build/pkg/bochsrc_disk.txt
           cp package/manifest.json build/pkg/manifest.json
           file build/pkg/libOSMod.so
           (cd build/pkg && zip -r ../OSMod.levipack .)
